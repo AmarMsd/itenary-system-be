@@ -1,4 +1,5 @@
--- Tabel dan bucket Marsneary. Jalankan sekali di SQL Editor Supabase. Aman bila dijalankan ulang.
+-- Tabel dan bucket Marsneary. Jalankan di SQL Editor Supabase, dan jalankan lagi setiap kali file ini berubah.
+-- Aman dijalankan ulang, data yang sudah ada tidak berubah.
 -- RLS aktif tanpa kebijakan apa pun, jadi hanya service_role yang bisa membaca dan menulis.
 
 begin;
@@ -45,13 +46,32 @@ create table if not exists public.marsneary_aktivitas (
   langkah jsonb not null default '[]'
 );
 
+-- Album foto. Satu lokasi bisa punya banyak foto.
+create table if not exists public.marsneary_lokasi (
+  id text primary key,
+  nama text not null,
+  lat double precision,
+  lng double precision,
+  dibuat timestamptz not null default now()
+);
+
+create table if not exists public.marsneary_album (
+  id text primary key,
+  lokasi text not null references public.marsneary_lokasi (id),
+  tanggal date not null,
+  dibuat timestamptz not null default now()
+);
+create index if not exists marsneary_album_lokasi on public.marsneary_album (lokasi);
+
 alter table public.marsneary_tempat enable row level security;
 alter table public.marsneary_perjalanan enable row level security;
 alter table public.marsneary_setelan enable row level security;
 alter table public.marsneary_aktivitas enable row level security;
+alter table public.marsneary_lokasi enable row level security;
+alter table public.marsneary_album enable row level security;
 
-revoke all on public.marsneary_tempat, public.marsneary_perjalanan, public.marsneary_setelan, public.marsneary_aktivitas from anon, authenticated;
-grant select, insert, update, delete on public.marsneary_tempat, public.marsneary_perjalanan, public.marsneary_setelan, public.marsneary_aktivitas to service_role;
+revoke all on public.marsneary_tempat, public.marsneary_perjalanan, public.marsneary_setelan, public.marsneary_aktivitas, public.marsneary_lokasi, public.marsneary_album from anon, authenticated;
+grant select, insert, update, delete on public.marsneary_tempat, public.marsneary_perjalanan, public.marsneary_setelan, public.marsneary_aktivitas, public.marsneary_lokasi, public.marsneary_album to service_role;
 
 -- Bucket privat. Foto hanya keluar lewat server Marsneary.
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)

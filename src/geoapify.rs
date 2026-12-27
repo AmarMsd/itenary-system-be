@@ -194,6 +194,14 @@ fn titik_jalan(hasil: &Value, jalan: &[String]) -> Option<Titik> {
 
 /// Semua kata penting pada nama yang lebih pendek harus ada di nama yang lain, dan nama di peta
 /// tidak boleh memuat kata yang tidak ada di web, karena itu biasanya cabang lain.
+/// Nama daerah sengaja tidak dipakai, karena beberapa tempat berbeda bisa punya nama daerah yang sama.
+fn nama_terdekat(r: &Value) -> Option<String> {
+    let jarak = r["distance"].as_f64()?;
+    let tempat = r["name"].as_str().filter(|n| !n.is_empty() && jarak <= 30.0);
+    let jalan = r["street"].as_str().filter(|j| j.to_lowercase().starts_with("jalan ") && jarak <= 150.0);
+    tempat.or(jalan).map(String::from)
+}
+
 fn nama_mirip(web: &str, alamat: &str, peta: &str) -> bool {
     const UMUM: [&str; 16] = [
         "cafe", "kafe", "coffee", "kopi", "resto", "restoran", "restaurant", "warung", "rumah", "makan", "wisata", "the", "dan", "and", "jogja", "yogyakarta",
@@ -323,10 +331,19 @@ impl Geoapify {
         Ok(titik_jalan(&self.ambil("/v1/geocode/search", &isian).await?, &jalan))
     }
 
+    async fn sekitar(&self, t: Titik) -> Result<Value, String> {
+        let isian = [("lat", t.0.to_string()), ("lon", t.1.to_string()), ("lang", "id".into()), ("limit", "1".into()), ("format", "json".into())];
+        self.ambil("/v1/geocode/reverse", &isian).await
+    }
+
+    /// Nama tempat atau jalan tepat di sebuah titik.
+    pub async fn nama_titik(&self, t: Titik) -> Result<Option<String>, String> {
+        Ok(nama_terdekat(&self.sekitar(t).await?["results"][0]))
+    }
+
     /// Kecamatan dan kota dari sebuah titik, misalnya "Gedong Tengen, Yogyakarta".
     pub async fn daerah(&self, t: Titik) -> Result<Option<String>, String> {
-        let isian = [("lat", t.0.to_string()), ("lon", t.1.to_string()), ("lang", "id".into()), ("limit", "1".into()), ("format", "json".into())];
-        let hasil = self.ambil("/v1/geocode/reverse", &isian).await?;
+        let hasil = self.sekitar(t).await?;
         let r = &hasil["results"][0];
         let mut bagian: Vec<&str> = ["district", "city", "county", "state"].iter().filter_map(|k| r[*k].as_str()).filter(|s| !s.is_empty()).collect();
         bagian.dedup();
@@ -368,6 +385,15 @@ pub fn terjangkau(pusat: Titik, t: &Tempat) -> bool {
 mod uji {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn nama_titik_tidak_memakai_nama_daerah() {
+        let nama = |r| nama_terdekat(&r);
+        assert_eq!(nama(json!({ "name": "Gedung Sate", "street": "Jalan Diponegoro", "distance": 3 })).as_deref(), Some("Gedung Sate"));
+        assert_eq!(nama(json!({ "name": "Indonesia Buku", "street": "Jalan Patehan Wetan", "distance": 116 })).as_deref(), Some("Jalan Patehan Wetan"));
+        assert_eq!(nama(json!({ "name": "Halte", "street": "Halte", "city": "Bantul", "distance": 270 })), None);
+        assert_eq!(nama(Value::Null), None);
+    }
 
     #[test]
     fn nama_dari_web_harus_mirip() {

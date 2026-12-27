@@ -690,6 +690,13 @@ impl Aplikasi {
         Ok(())
     }
 
+    /// Usulan nama untuk lokasi foto. Kosong bila tidak diketahui, karena pengguna bisa menulisnya sendiri.
+    pub async fn nama_lokasi(&self, t: Titik, p: &Permintaan<'_>) -> Option<String> {
+        let g = self.geoapify.as_ref()?;
+        self.bayar(1, p).ok()?;
+        g.nama_titik(t).await.ok().flatten()
+    }
+
     /// Tempat viral dari web beserta titiknya di peta, bila ketemu.
     async fn viral(&self, g: &Geoapify, p: &Permintaan<'_>, b: &Bacaan, pusat: Titik) -> Result<Vec<(TempatViral, Option<Tempat>)>, String> {
         let claude = self.claude.as_ref().ok_or("Claude belum aktif")?;

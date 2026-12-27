@@ -2,6 +2,7 @@
 //! Disimpan di Supabase, atau di file bila Supabase tidak diatur.
 use crate::aktivitas::{Aktivitas, Catatan};
 use crate::data::Jenis;
+use crate::geo::km_lurus;
 use crate::supabase::Supabase;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -13,6 +14,9 @@ use std::{
 const MAKS_TEMPAT: usize = 1000;
 const MAKS_PERJALANAN: usize = 300;
 const MAKS_FOTO: usize = 60;
+const MAKS_ALBUM: usize = 2000;
+/// Nama yang sama lebih jauh dari ini dianggap tempat lain, misalnya Alun-Alun di dua kota.
+const KM_SELOKASI: f64 = 1.0;
 pub const MAKS_UKURAN_FOTO: usize = 3 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,12 +162,59 @@ impl Default for Setelan {
     }
 }
 
+/// Satu tempat di album. Foto-foto di tempat yang sama menunjuk ke lokasi yang sama.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Lokasi {
+    pub id: String,
+    pub nama: String,
+    #[serde(default)]
+    pub lat: Option<f64>,
+    #[serde(default)]
+    pub lng: Option<f64>,
+}
+
+impl Lokasi {
+    fn titik(&self) -> Option<(f64, f64)> {
+        self.lat.zip(self.lng)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FotoAlbum {
+    pub id: String,
+    /// Id lokasinya.
+    pub lokasi: String,
+    /// YYYY-MM-DD
+    pub tanggal: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Album {
+    pub lokasi: Vec<Lokasi>,
+    pub foto: Vec<FotoAlbum>,
+}
+
+/// Tempat dan tanggal foto seperti yang diisi pengguna.
+#[derive(Clone, Debug, Deserialize)]
+pub struct RincianFoto {
+    pub nama: String,
+    #[serde(default)]
+    pub lat: Option<f64>,
+    #[serde(default)]
+    pub lng: Option<f64>,
+    pub tanggal: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Isi {
     pub tempat: Vec<TempatSimpan>,
     pub perjalanan: Vec<Perjalanan>,
     pub setelan: Setelan,
+    /// Hanya terisi di file. Untuk dibaca, pakai `Simpan::album`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album: Option<Album>,
 }
 
 /// Yang boleh dilihat orang lewat tautan: tanpa titik berangkat, penginapan, biaya, dan catatan pribadi.
@@ -302,8 +353,38 @@ enum Gudang {
 impl Gudang {
     async fn semua(&self) -> Hasil<Isi> {
         match self {
-            Self::Berkas(b) => Ok(b.isi()),
+            Self::Berkas(b) => Ok(Isi { album: None, ..b.isi() }),
             Self::Supabase(s) => s.semua().await,
+        }
+    }
+    async fn album(&self) -> Hasil<Album> {
+        match self {
+            Self::Berkas(b) => Ok(b.isi().album.unwrap_or_default()),
+            Self::Supabase(s) => s.album().await,
+        }
+    }
+    async fn taruh_lokasi(&self, l: &Lokasi) -> Hasil<()> {
+        match self {
+            Self::Berkas(b) => b.ubah(|i| pasang(&mut i.album.get_or_insert_default().lokasi, l.clone(), |x| &x.id)),
+            Self::Supabase(s) => s.taruh_lokasi(l).await,
+        }
+    }
+    async fn buang_lokasi(&self, id: &str) -> Hasil<()> {
+        match self {
+            Self::Berkas(b) => b.ubah(|i| i.album.get_or_insert_default().lokasi.retain(|l| l.id != id)),
+            Self::Supabase(s) => s.buang_lokasi(id).await,
+        }
+    }
+    async fn taruh_foto_album(&self, f: &FotoAlbum) -> Hasil<()> {
+        match self {
+            Self::Berkas(b) => b.ubah(|i| pasang(&mut i.album.get_or_insert_default().foto, f.clone(), |x| &x.id)),
+            Self::Supabase(s) => s.taruh_foto_album(f).await,
+        }
+    }
+    async fn buang_foto_album(&self, id: &str) -> Hasil<()> {
+        match self {
+            Self::Berkas(b) => b.ubah(|i| i.album.get_or_insert_default().foto.retain(|f| f.id != id)),
+            Self::Supabase(s) => s.buang_foto_album(id).await,
         }
     }
     async fn tempat(&self) -> Hasil<Vec<TempatSimpan>> {
@@ -495,9 +576,7 @@ impl Simpan {
     }
 
     pub async fn tambah_foto(&self, perjalanan: &str, isi: Vec<u8>) -> Hasil<Option<String>> {
-        if !isi.starts_with(&[0xff, 0xd8, 0xff]) || isi.len() > MAKS_UKURAN_FOTO {
-            return isian("Foto harus JPEG dan paling besar 3 MB");
-        }
+        periksa_foto(&isi)?;
         match self.gudang.perjalanan(perjalanan).await? {
             None => return Ok(None),
             Some(p) if p.foto.len() >= MAKS_FOTO => return isian(format!("Satu perjalanan paling banyak {MAKS_FOTO} foto")),
@@ -533,6 +612,100 @@ impl Simpan {
 
     pub async fn foto(&self, id: &str) -> Hasil<Option<Vec<u8>>> {
         if kode_sah(id) { self.gudang.foto(id).await } else { Ok(None) }
+    }
+
+    pub async fn album(&self) -> Hasil<Album> {
+        self.gudang.album().await
+    }
+
+    /// Lokasi yang sama dipakai lagi, atau dibuat bila belum ada.
+    async fn lokasi_untuk(&self, album: &Album, r: &RincianFoto) -> Hasil<String> {
+        let titik = r.lat.zip(r.lng);
+        if let Some(l) = selokasi(album, &r.nama, titik, None) {
+            if let (None, Some((lat, lng))) = (l.titik(), titik) {
+                self.gudang.taruh_lokasi(&Lokasi { lat: Some(lat), lng: Some(lng), ..l.clone() }).await?;
+            }
+            return Ok(l.id.clone());
+        }
+        let l = Lokasi { id: kode_acak()?, nama: rapi(&r.nama), lat: titik.map(|t| t.0), lng: titik.map(|t| t.1) };
+        self.gudang.taruh_lokasi(&l).await?;
+        Ok(l.id)
+    }
+
+    /// Lokasi tanpa foto tidak perlu disimpan. Dibaca ulang karena baru saja berubah.
+    async fn rapikan_lokasi(&self) -> Hasil<Album> {
+        let mut album = self.gudang.album().await?;
+        let (dipakai, kosong): (Vec<_>, Vec<_>) = album.lokasi.into_iter().partition(|l| album.foto.iter().any(|f| f.lokasi == l.id));
+        for l in kosong {
+            self.gudang.buang_lokasi(&l.id).await?;
+        }
+        album.lokasi = dipakai;
+        Ok(album)
+    }
+
+    pub async fn tambah_album(&self, isi: Vec<u8>, r: RincianFoto) -> Hasil<Album> {
+        periksa_foto(&isi)?;
+        periksa_rincian(&r)?;
+        let _giliran = self.giliran.lock().await;
+        // Dibaca dulu, supaya foto tidak terunggah bila tabel albumnya belum dibuat.
+        let album = self.gudang.album().await?;
+        if album.foto.len() >= MAKS_ALBUM {
+            return isian(format!("Album sudah penuh, paling banyak {MAKS_ALBUM} foto"));
+        }
+        let id = kode_acak()?;
+        self.gudang.taruh_foto(&id, isi).await?;
+        let catat = async {
+            let lokasi = self.lokasi_untuk(&album, &r).await?;
+            self.gudang.taruh_foto_album(&FotoAlbum { id: id.clone(), lokasi, tanggal: r.tanggal.clone() }).await
+        };
+        if let Err(e) = catat.await {
+            self.gudang.buang_foto(&[id]).await;
+            return Err(e);
+        }
+        self.gudang.album().await
+    }
+
+    /// `None` berarti fotonya tidak ada.
+    pub async fn pindah_album(&self, id: &str, r: RincianFoto) -> Hasil<Option<Album>> {
+        periksa_rincian(&r)?;
+        let _giliran = self.giliran.lock().await;
+        let album = self.gudang.album().await?;
+        if !album.foto.iter().any(|f| f.id == id) {
+            return Ok(None);
+        }
+        let lokasi = self.lokasi_untuk(&album, &r).await?;
+        self.gudang.taruh_foto_album(&FotoAlbum { id: id.into(), lokasi, tanggal: r.tanggal }).await?;
+        self.rapikan_lokasi().await.map(Some)
+    }
+
+    pub async fn hapus_album(&self, id: &str) -> Hasil<Album> {
+        let _giliran = self.giliran.lock().await;
+        let ada = self.gudang.album().await?.foto.iter().any(|f| f.id == id);
+        if ada {
+            self.gudang.buang_foto_album(id).await?;
+            self.gudang.buang_foto(&[id.to_string()]).await;
+        }
+        self.rapikan_lokasi().await
+    }
+
+    /// Mengganti nama lokasi. Bila namanya sama dengan lokasi lain di dekatnya, keduanya digabung.
+    pub async fn ganti_lokasi(&self, id: &str, nama: &str) -> Hasil<Option<Album>> {
+        periksa_nama_lokasi(nama)?;
+        let _giliran = self.giliran.lock().await;
+        let album = self.gudang.album().await?;
+        let Some(l) = album.lokasi.iter().find(|l| l.id == id) else { return Ok(None) };
+        match selokasi(&album, nama, l.titik(), Some(id)) {
+            None => self.gudang.taruh_lokasi(&Lokasi { nama: rapi(nama), ..l.clone() }).await?,
+            Some(tujuan) => {
+                if let (None, Some(_)) = (tujuan.titik(), l.titik()) {
+                    self.gudang.taruh_lokasi(&Lokasi { lat: l.lat, lng: l.lng, ..tujuan.clone() }).await?;
+                }
+                for f in album.foto.iter().filter(|f| f.lokasi == id) {
+                    self.gudang.taruh_foto_album(&FotoAlbum { lokasi: tujuan.id.clone(), ..f.clone() }).await?;
+                }
+            }
+        }
+        self.rapikan_lokasi().await.map(Some)
     }
 
     async fn dibagikan(&self, kode: &str) -> Hasil<Option<Perjalanan>> {
@@ -582,6 +755,40 @@ impl Simpan {
             Gudang::Supabase(s) => s.kosongkan().await,
         }
     }
+}
+
+fn periksa_foto(isi: &[u8]) -> Hasil<()> {
+    if isi.starts_with(&[0xff, 0xd8, 0xff]) && isi.len() <= MAKS_UKURAN_FOTO { Ok(()) } else { isian("Foto harus JPEG dan paling besar 3 MB") }
+}
+
+fn rapi(nama: &str) -> String {
+    nama.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn periksa_nama_lokasi(nama: &str) -> Hasil<()> {
+    if !nama.trim().is_empty() && teks_sah(nama, 120) { Ok(()) } else { isian("Isi nama lokasinya, paling panjang 120 huruf") }
+}
+
+fn periksa_rincian(r: &RincianFoto) -> Hasil<()> {
+    periksa_nama_lokasi(&r.nama)?;
+    let titik = match (r.lat, r.lng) {
+        (None, None) => true,
+        (Some(lat), Some(lng)) => titik_sah(lat, lng),
+        _ => false,
+    };
+    let tanggal = r.tanggal.len() == 10 && chrono::NaiveDate::parse_from_str(&r.tanggal, "%Y-%m-%d").is_ok();
+    if titik && tanggal { Ok(()) } else { isian("Lokasi atau tanggal foto tidak dikenali") }
+}
+
+/// Lokasi dengan nama yang sama dan tidak berjauhan. Yang terdekat didahulukan, lalu yang belum punya titik.
+fn selokasi<'a>(album: &'a Album, nama: &str, titik: Option<(f64, f64)>, selain: Option<&str>) -> Option<&'a Lokasi> {
+    let nama = rapi(nama).to_lowercase();
+    let jarak = |l: &Lokasi| l.titik().zip(titik).map_or(KM_SELOKASI, |(a, b)| km_lurus(a, b));
+    album
+        .lokasi
+        .iter()
+        .filter(|l| Some(l.id.as_str()) != selain && rapi(&l.nama).to_lowercase() == nama && jarak(l) <= KM_SELOKASI)
+        .min_by(|a, b| jarak(a).total_cmp(&jarak(b)))
 }
 
 fn periksa_perjalanan(p: &Perjalanan) -> Hasil<()> {
@@ -672,6 +879,39 @@ mod uji {
         assert!(s.foto_cerita(&kode, &foto).await.unwrap().is_some() && s.foto_cerita(&kode, &kode).await.unwrap().is_none());
         s.hapus_perjalanan(&p.id).await.unwrap();
         assert!(s.foto(&foto).await.unwrap().is_none());
+        std::fs::remove_dir_all(f).unwrap();
+    }
+
+    #[tokio::test]
+    async fn album_menyatukan_tempat_yang_sama() {
+        let (s, f) = sementara();
+        let jpeg = || vec![0xff, 0xd8, 0xff, 1];
+        let r = |nama: &str, titik: Option<(f64, f64)>| RincianFoto { nama: nama.into(), lat: titik.map(|t| t.0), lng: titik.map(|t| t.1), tanggal: "2026-12-28".into() };
+        let jogja = Some((-7.8118, 110.3631));
+        s.tambah_album(jpeg(), r("Alun-Alun", None)).await.unwrap();
+        // Penulisan berbeda dan titiknya menyusul, tetap satu tempat.
+        s.tambah_album(jpeg(), r("  alun-alun ", jogja)).await.unwrap();
+        let a = s.tambah_album(jpeg(), r("Alun-Alun", Some((-7.8125, 110.3640)))).await.unwrap();
+        assert_eq!((a.lokasi.len(), a.foto.len(), a.lokasi[0].titik()), (1, 3, jogja));
+        // Nama sama di kota lain, dan nama lain di titik yang sama, tidak menyatu.
+        s.tambah_album(jpeg(), r("Alun-Alun", Some((-6.9218, 107.6071)))).await.unwrap();
+        let a = s.tambah_album(jpeg(), r("Kedai", jogja)).await.unwrap();
+        assert_eq!(a.lokasi.len(), 3);
+        // Mengganti nama menjadi sama akan menggabungkan, dan lokasi kosong hilang.
+        let kedai = a.lokasi.iter().find(|l| l.nama == "Kedai").unwrap().id.clone();
+        let a = s.ganti_lokasi(&kedai, "ALUN-ALUN").await.unwrap().unwrap();
+        assert_eq!((a.lokasi.len(), a.foto.iter().filter(|x| x.lokasi == a.lokasi[0].id).count()), (2, 4));
+        let pertama = a.foto[0].id.clone();
+        let a = s.pindah_album(&pertama, r("Malioboro", None)).await.unwrap().unwrap();
+        assert_eq!(a.lokasi.len(), 3);
+        let a = s.hapus_album(&pertama).await.unwrap();
+        assert_eq!((a.lokasi.len(), a.foto.len()), (2, 4));
+        assert!(s.foto(&pertama).await.unwrap().is_none());
+        assert!(s.tambah_album(b"<svg>".to_vec(), r("A", None)).await.is_err());
+        assert!(s.tambah_album(jpeg(), r(" ", None)).await.is_err());
+        assert!(s.pindah_album("x", r("A", None)).await.unwrap().is_none());
+        assert_eq!(Simpan::berkas(f.clone()).unwrap().album().await.unwrap(), a);
+        assert!(!serde_json::to_string(&s.semua().await.unwrap()).unwrap().contains("album"));
         std::fs::remove_dir_all(f).unwrap();
     }
 

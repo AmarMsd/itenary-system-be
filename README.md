@@ -34,9 +34,9 @@ Batas harian diatur di `.env` dan dihitung di `.kuota.json`. Satu pertanyaan mem
 
 ## Menyimpan data di Supabase
 
-Tempat tersimpan, perjalanan, biaya, foto, cerita, dan riwayat disimpan di Supabase, baik yang di-hosting sendiri maupun di supabase.com.
+Tempat tersimpan, perjalanan, biaya, foto, album, cerita, dan riwayat disimpan di Supabase, baik yang di-hosting sendiri maupun di supabase.com.
 
-1. Buka SQL Editor di Supabase, tempel isi [`deploy/supabase.sql`](deploy/supabase.sql), lalu jalankan. Ini membuat empat tabel berawalan `marsneary_` dan bucket privat `marsneary-foto`.
+1. Buka SQL Editor di Supabase, tempel isi [`deploy/supabase.sql`](deploy/supabase.sql), lalu jalankan. Ini membuat enam tabel berawalan `marsneary_` dan bucket privat `marsneary-foto`.
 2. Isi `.env` di server:
 
    | Nama | Isi |
@@ -45,6 +45,10 @@ Tempat tersimpan, perjalanan, biaya, foto, cerita, dan riwayat disimpan di Supab
    | `SUPABASE_SERVICE_ROLE_KEY` | Key `service_role`, bukan `anon` |
 
 3. Jalankan ulang backend. Terminal harus menulis `Data pribadi: Supabase`, tanpa baris "belum bisa dibuka" sesudahnya.
+
+Setiap kali `deploy/supabase.sql` berubah, jalankan lagi isinya di SQL Editor. Data yang sudah ada tidak berubah. Bila belum dijalankan, menu Album menampilkan "Tabel di Supabase belum lengkap", sedangkan menu lain tetap berjalan.
+
+Foto di album menyatu bila nama lokasinya sama dan jaraknya paling jauh 1 km. Nama yang sama di kota lain tetap terpisah.
 
 Key `service_role` melewati semua aturan akses Supabase, jadi hanya boleh ada di `.env` server. Browser tidak pernah menerimanya. RLS aktif tanpa kebijakan, sehingga key `anon` tidak bisa membaca tabelnya. Bila proyek Supabase yang sama punya kebijakan Storage yang berlaku untuk semua bucket, batasi dulu supaya tidak mencakup `marsneary-foto`.
 
@@ -113,7 +117,7 @@ Isi `.env` seperti `.env.example`, lalu jalankan `docker compose up -d --build` 
 | `src/geoapify.rs` | Pencarian tempat, titik dari nama, dan rute |
 | `src/jam.rs` | Membaca jam buka format OpenStreetMap |
 | `src/api.rs` | Semua alamat `/api` |
-| `src/simpan.rs` | Data pribadi: pemeriksaan, foto, dan cerita yang dibagikan |
+| `src/simpan.rs` | Data pribadi: pemeriksaan, foto, album, dan cerita yang dibagikan |
 | `src/supabase.rs` | Menyimpan ke Supabase |
 | `src/aktivitas.rs` | Langkah dan riwayat dalam bahasa sehari-hari |
 | `src/cuaca.rs` | Ramalan hujan dari Open-Meteo |

@@ -1,6 +1,6 @@
 //! Penyimpanan di Supabase lewat REST dan Storage. Hanya server ini yang memegang key-nya.
 use crate::aktivitas::Catatan;
-use crate::simpan::{Gagal, Isi, Perjalanan, Setelan, TempatSimpan};
+use crate::simpan::{Album, FotoAlbum, Gagal, Isi, Lokasi, Perjalanan, Setelan, TempatSimpan};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, redirect::Policy};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -82,7 +82,43 @@ impl Supabase {
         let perjalanan = self.ambil("marsneary_perjalanan", &[("select", "*"), ("order", "dibuat")]);
         let setelan = self.ambil::<Setelan>("marsneary_setelan", &[("select", "*")]);
         let (tempat, perjalanan, setelan) = tokio::try_join!(self.tempat(), perjalanan, setelan)?;
-        Ok(Isi { tempat, perjalanan, setelan: setelan.into_iter().next().unwrap_or_default() })
+        Ok(Isi { tempat, perjalanan, setelan: setelan.into_iter().next().unwrap_or_default(), album: None })
+    }
+
+    pub async fn album(&self) -> Hasil<Album> {
+        let lokasi = self.ambil("marsneary_lokasi", &[("select", "*"), ("order", "dibuat")]);
+        // Diurutkan juga menurut id, supaya urutan halaman berikutnya pasti.
+        let foto = async {
+            let mut semua: Vec<FotoAlbum> = vec![];
+            loop {
+                // Supabase biasanya membatasi 1000 baris sekali ambil.
+                let mulai = semua.len().to_string();
+                let bagian = self.ambil("marsneary_album", &[("select", "*"), ("order", "dibuat,id"), ("offset", &mulai), ("limit", "500")]).await?;
+                let habis = bagian.len() < 500;
+                semua.extend(bagian);
+                if habis {
+                    return Ok(semua);
+                }
+            }
+        };
+        let (lokasi, foto) = tokio::try_join!(lokasi, foto)?;
+        Ok(Album { lokasi, foto })
+    }
+
+    pub async fn taruh_lokasi(&self, l: &Lokasi) -> Hasil<()> {
+        self.taruh("marsneary_lokasi", l).await
+    }
+
+    pub async fn buang_lokasi(&self, id: &str) -> Hasil<()> {
+        self.buang("marsneary_lokasi", ("id", &format!("eq.{id}"))).await
+    }
+
+    pub async fn taruh_foto_album(&self, f: &FotoAlbum) -> Hasil<()> {
+        self.taruh("marsneary_album", f).await
+    }
+
+    pub async fn buang_foto_album(&self, id: &str) -> Hasil<()> {
+        self.buang("marsneary_album", ("id", &format!("eq.{id}"))).await
     }
 
     pub async fn taruh_tempat(&self, t: &TempatSimpan) -> Hasil<()> {

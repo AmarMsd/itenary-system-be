@@ -6,13 +6,13 @@ use crate::{
     layanan::{Aplikasi, Galat, Kebutuhan, Permintaan, Pihak},
     masuk::{Masuk, Tolak},
     rencana::{Asal, Sisa},
-    simpan::{self, Gagal, Hasil, Perjalanan, Setelan, Simpan, TempatSimpan},
+    simpan::{self, Album, Gagal, Hasil, Perjalanan, RincianFoto, Setelan, Simpan, TempatSimpan},
 };
 use axum::{
     Extension, Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
@@ -344,6 +344,45 @@ async fn hapus_foto(State(s): S, Path((id, foto)): Path<(String, String)>) -> Re
     jawab(&s, s.simpan.hapus_foto(&id, &foto).await.map(|_| beres()))
 }
 
+async fn album(State(s): S) -> Response {
+    jawab(&s, s.simpan.album().await.map(Json))
+}
+
+fn album_atau_hilang(a: Option<Album>) -> Response {
+    a.map_or_else(|| galat(StatusCode::NOT_FOUND, "tidak_ada", "Foto atau lokasi ini sudah tidak ada. Muat ulang album"), |a| Json(a).into_response())
+}
+
+/// Badannya foto. Tempat dan tanggalnya ada di header, supaya tidak tercatat di alamat.
+async fn tambah_album(State(s): S, kepala: HeaderMap, isi: Bytes) -> Response {
+    let rincian = kepala.get("x-rincian").and_then(|v| v.to_str().ok()).and_then(|v| serde_json::from_str::<RincianFoto>(v).ok());
+    let Some(r) = rincian else { return tak_valid("Lokasi atau tanggal foto tidak dikenali") };
+    jawab(&s, s.simpan.tambah_album(isi.to_vec(), r).await.map(Json))
+}
+
+async fn pindah_album(State(s): S, Path(id): Path<String>, Json(r): Json<RincianFoto>) -> Response {
+    jawab(&s, s.simpan.pindah_album(&id, r).await.map(album_atau_hilang))
+}
+
+async fn hapus_album(State(s): S, Path(id): Path<String>) -> Response {
+    jawab(&s, s.simpan.hapus_album(&id).await.map(Json))
+}
+
+#[derive(Deserialize)]
+struct NamaLokasi {
+    nama: String,
+}
+
+async fn ganti_lokasi(State(s): S, Path(id): Path<String>, Json(n): Json<NamaLokasi>) -> Response {
+    jawab(&s, s.simpan.ganti_lokasi(&id, &n.nama).await.map(album_atau_hilang))
+}
+
+async fn nama_lokasi(State(s): S, Json(l): Json<Lokasi>) -> Response {
+    let Some(t) = l.titik() else { return tak_valid("Koordinat tidak dikenali") };
+    let (sekarang, pelapor) = (kini(None), Pelapor::default());
+    let nama = s.app.nama_lokasi(t, &permintaan_singkat(Some(t), &sekarang, &pelapor)).await;
+    Json(json!({ "nama": nama })).into_response()
+}
+
 fn kirim_foto(s: &Server, hasil: Hasil<Option<Vec<u8>>>) -> Response {
     let kirim = |b: Option<Vec<u8>>| {
         b.map_or_else(
@@ -467,6 +506,10 @@ pub fn wajib() -> Router<Arc<Server>> {
         .route("/api/perjalanan/{id}/foto", post(tambah_foto).layer(DefaultBodyLimit::max(simpan::MAKS_UKURAN_FOTO + 1024)))
         .route("/api/perjalanan/{id}/foto/{foto}", delete(hapus_foto))
         .route("/api/foto/{id}", get(foto))
+        .route("/api/album", get(album).post(tambah_album).layer(DefaultBodyLimit::max(simpan::MAKS_UKURAN_FOTO + 1024)))
+        .route("/api/album/{id}", put(pindah_album).delete(hapus_album))
+        .route("/api/lokasi/{id}", put(ganti_lokasi))
+        .route("/api/nama-lokasi", post(nama_lokasi))
         .route("/api/aktivitas", get(aktivitas).delete(kosongkan_aktivitas))
 }
 
