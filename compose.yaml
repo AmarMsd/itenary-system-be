@@ -1,0 +1,22 @@
+name: itenary-ai
+
+services:
+  itenary-ai:
+    build:
+      context: .
+      additional_contexts:
+        # Repo itenary-system-fe, di-clone di sebelah folder ini.
+        frontend: ../frontend
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      # Hanya bisa dicapai dari server ini. Dari luar lewat Cloudflare Tunnel.
+      - "127.0.0.1:8787:8080"
+    volumes:
+      - data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  data:

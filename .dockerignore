@@ -1,0 +1,5 @@
+.env
+.kuota.json
+target
+.git
+.DS_Store

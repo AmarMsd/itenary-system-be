@@ -1,0 +1,9 @@
+target/
+.kuota.json
+.DS_Store
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.claude/
