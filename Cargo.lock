@@ -865,6 +865,7 @@ dependencies = [
  "axum",
  "chrono",
  "dotenvy",
+ "futures-util",
  "hmac",
  "reqwest",
  "schemars",

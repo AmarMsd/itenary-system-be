@@ -32,6 +32,13 @@ impl Kuota {
         Self { berkas, batas, catatan: Mutex::new(catatan) }
     }
 
+    /// Pemakaian hari ini dan batasnya.
+    pub fn lihat(&self, layanan: Layanan, tanggal: &str) -> (u32, u32) {
+        let c = self.catatan.lock().unwrap_or_else(|e| e.into_inner());
+        let terpakai = if c.tanggal == tanggal { c.terpakai.get(&layanan).copied().unwrap_or(0) } else { 0 };
+        (terpakai, self.batas[&layanan])
+    }
+
     /// Mencatat `n` pemakaian sebelum panggilan dikirim. `false` berarti batas hari ini tercapai.
     pub fn ambil(&self, layanan: Layanan, n: u32, tanggal: &str) -> bool {
         let mut c = self.catatan.lock().unwrap_or_else(|e| e.into_inner());

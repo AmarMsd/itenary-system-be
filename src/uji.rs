@@ -226,3 +226,28 @@ fn rute_lambat_tidak_membuat_tempat_keburu_tutup() {
     }
     assert!(sempat_salah > 0, "tes ini harus memuat kasus yang bermasalah");
 }
+
+#[test]
+fn lama_perjalanan_dibaca() {
+    for (teks, n) in [("3 hari di jogja", 3), ("dua hari ke bandung", 2), ("2 hari 1 malam", 2), ("3 malam", 4), ("berangkat 3 hari lagi", 1), ("cuma 3 jam", 1), ("", 1), ("30 hari", 5)] {
+        assert_eq!(tanya::jumlah_hari(teks), n, "{teks}");
+    }
+}
+
+#[test]
+fn susun_ulang_hanya_mengubah_urutan_bila_perlu() {
+    use crate::rencana::{Sisa, jadwal_sisa, urutkan_sisa};
+    let s = |id: &str, lng: f64, tutup: Option<i32>| Sisa { id: id.into(), lat: -7.8, lng, durasi: 60, buka: tutup.map(|_| 480), tutup };
+    let dari = (-7.8, 110.36);
+    // Semua masih sempat, jadi urutannya tetap.
+    let santai = [s("a", 110.40, None), s("b", 110.37, None), s("c", 110.38, Some(1200))];
+    assert_eq!(urutkan_sisa(dari, 600, &santai), [0, 1, 2]);
+    // "c" keburu tutup bila didatangi terakhir.
+    let telat = [s("a", 110.40, None), s("b", 110.37, None), s("c", 110.38, Some(700))];
+    let u = urutkan_sisa(dari, 600, &telat);
+    assert_eq!(u[0], 2, "{u:?}");
+    let j = jadwal_sisa(600, &[&telat[2], &telat[0]], &[(1.0, 10), (2.0, 20)]);
+    assert_eq!((j[0].tiba.as_str(), j[1].tiba.as_str(), j[0].sempat), ("10.10", "11.30", true));
+    assert!(!jadwal_sisa(695, &[&telat[2]], &[(1.0, 10)])[0].sempat);
+    assert!(urutkan_sisa(dari, 600, &[]).is_empty());
+}

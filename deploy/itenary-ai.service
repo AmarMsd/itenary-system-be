@@ -7,7 +7,7 @@ Wants=network-online.target
 ExecStart=/opt/itenary-ai/itenary-ai
 # Hanya bisa dicapai dari server ini. Dari luar lewat Cloudflare Tunnel, jadi login tetap wajib.
 Environment=HOST_DENGAR=127.0.0.1 PORT=8787 PUBLIK=1
-Environment=DIST_DIR=/opt/itenary-ai/dist BERKAS_KUOTA=/var/lib/itenary-ai/kuota.json
+Environment=DIST_DIR=/opt/itenary-ai/dist BERKAS_KUOTA=/var/lib/itenary-ai/kuota.json DATA_DIR=/var/lib/itenary-ai/pribadi
 EnvironmentFile=/etc/itenary-ai.env
 Restart=on-failure
 RestartSec=5

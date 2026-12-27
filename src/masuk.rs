@@ -1,5 +1,5 @@
-//! Login satu pengguna. Sesi disimpan di cookie bertanda tangan, jadi tetap berlaku setelah server dimulai ulang.
-//! Mengganti kata sandi membatalkan semua sesi.
+//! Login satu pengguna dengan username dan kata sandi. Sesi disimpan di cookie bertanda tangan, jadi tetap berlaku setelah server dimulai ulang.
+//! Mengganti username atau kata sandi membatalkan semua sesi.
 use argon2::Argon2;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
@@ -28,9 +28,11 @@ pub enum Tolak {
     TerlaluSering,
 }
 
-fn turunkan(sandi: &str) -> [u8; 32] {
+/// Username tidak membedakan huruf besar, supaya koreksi otomatis di HP tidak menggagalkan login.
+fn turunkan(nama: &str, sandi: &str) -> [u8; 32] {
+    let gabung = format!("{}\0{sandi}", nama.trim().to_lowercase());
     let mut k = [0; 32];
-    Argon2::default().hash_password_into(sandi.as_bytes(), b"itenary-ai/sesi-v1", &mut k).expect("ukuran kunci tetap");
+    Argon2::default().hash_password_into(gabung.as_bytes(), b"itenary-ai/sesi-v2", &mut k).expect("ukuran kunci tetap");
     k
 }
 
@@ -39,11 +41,11 @@ fn detik_kini() -> u64 {
 }
 
 impl Masuk {
-    pub fn baru(sandi: &str, aman: bool) -> Result<Self, String> {
+    pub fn baru(nama: &str, sandi: &str, aman: bool) -> Result<Self, String> {
         if sandi.chars().count() < PANJANG_MINIMAL {
             return Err(format!("KATA_SANDI terlalu pendek, minimal {PANJANG_MINIMAL} karakter"));
         }
-        Ok(Self { kunci: turunkan(sandi), percobaan: Mutex::default(), aman })
+        Ok(Self { kunci: turunkan(nama, sandi), percobaan: Mutex::default(), aman })
     }
 
     fn tanda(&self, isi: &str) -> Hmac<Sha256> {
@@ -52,8 +54,8 @@ impl Masuk {
         m
     }
 
-    /// Memeriksa kata sandi dan mengembalikan isi header Set-Cookie. Lambat dengan sengaja.
-    pub fn coba(&self, sandi: &str) -> Result<String, Tolak> {
+    /// Memeriksa username dan kata sandi, lalu mengembalikan isi header Set-Cookie. Lambat dengan sengaja.
+    pub fn coba(&self, nama: &str, sandi: &str) -> Result<String, Tolak> {
         {
             // Dicatat sebelum diperiksa, supaya percobaan serentak tetap terhitung.
             let mut p = self.percobaan.lock().unwrap_or_else(|e| e.into_inner());
@@ -66,7 +68,7 @@ impl Masuk {
             p.push_back(Instant::now());
         }
         // Dibandingkan lewat tanda tangan, yang waktunya tidak bergantung pada isi.
-        let coba = Self { kunci: turunkan(sandi), percobaan: Mutex::default(), aman: self.aman };
+        let coba = Self { kunci: turunkan(nama, sandi), percobaan: Mutex::default(), aman: self.aman };
         let bukti = coba.tanda("sandi").finalize().into_bytes();
         self.tanda("sandi").verify_slice(&bukti).map_err(|_| Tolak::Salah)?;
         self.percobaan.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -110,24 +112,26 @@ mod uji {
 
     #[test]
     fn sesi_hanya_untuk_sandi_yang_benar() {
-        let m = Masuk::baru(SANDI, true).unwrap();
-        let c = m.coba(SANDI).unwrap();
+        let m = Masuk::baru("amar", SANDI, true).unwrap();
+        let c = m.coba(" Amar", SANDI).unwrap();
         assert!(c.contains("HttpOnly") && c.contains("Secure") && c.contains("SameSite=Strict"));
         let isi = c.split(';').next().unwrap();
         assert!(m.sah(&format!("lain=1; {isi}")));
         assert!(!m.sah(&isi.replace("sesi=1", "sesi=2")));
         assert!(!m.sah("sesi=") && !m.sah("") && !m.sah("sesi=9999999999.00"));
         assert!(!m.sah(&format!("sesi={}", m.token(detik_kini() - 1))));
-        assert!(!Masuk::baru("sandi-lain-untuk-tes", true).unwrap().sah(isi));
+        assert!(!Masuk::baru("amar", "sandi-lain-untuk-tes", true).unwrap().sah(isi));
+        assert!(!Masuk::baru("lain", SANDI, true).unwrap().sah(isi));
+        assert_eq!(m.coba("lain", SANDI), Err(Tolak::Salah));
     }
 
     #[test]
     fn percobaan_dibatasi_dan_sandi_pendek_ditolak() {
-        assert!(Masuk::baru("pendek", false).is_err());
-        let m = Masuk::baru(SANDI, false).unwrap();
+        assert!(Masuk::baru("amar", "pendek", false).is_err());
+        let m = Masuk::baru("amar", SANDI, false).unwrap();
         for _ in 0..MAKS_GAGAL {
-            assert_eq!(m.coba("salah"), Err(Tolak::Salah));
+            assert_eq!(m.coba("amar", "salah"), Err(Tolak::Salah));
         }
-        assert_eq!(m.coba(SANDI), Err(Tolak::TerlaluSering));
+        assert_eq!(m.coba("amar", SANDI), Err(Tolak::TerlaluSering));
     }
 }

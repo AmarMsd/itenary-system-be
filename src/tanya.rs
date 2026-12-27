@@ -5,6 +5,8 @@ use std::collections::HashMap;
 
 #[derive(Debug, Default)]
 pub struct Maksud {
+    /// Bagian dari perjalanan beberapa hari, jadi diisi dari pagi sampai malam.
+    pub sehari_penuh: bool,
     pub asal: Option<(String, Titik)>,
     pub tujuan: Vec<String>,
     pub hindari: Vec<String>,
@@ -100,10 +102,37 @@ pub fn geser_hari(teks: &str, hari_ini: u32) -> u32 {
     }
 }
 
+/// "3 hari di Jogja" atau "2 malam". Bawaannya satu hari.
+pub fn jumlah_hari(teks: &str) -> u32 {
+    let teks = teks.to_lowercase();
+    let kata: Vec<&str> = teks.split(|c: char| !c.is_alphanumeric()).filter(|k| !k.is_empty()).collect();
+    let angka = |k: &str| match k {
+        "satu" | "sehari" => Some(1),
+        "dua" => Some(2),
+        "tiga" => Some(3),
+        "empat" => Some(4),
+        "lima" => Some(5),
+        k => k.parse::<u32>().ok(),
+    };
+    // "3 hari lagi" berarti berangkatnya nanti, bukan lamanya.
+    let hari = (0..kata.len()).filter_map(|i| {
+        let lagi = matches!(kata.get(i + 2), Some(&"lagi" | &"kemudian" | &"lalu"));
+        let n = angka(kata[i])?;
+        match kata.get(i + 1) {
+            Some(&"hari") if !lagi => Some(n),
+            Some(&"malam") if !lagi => Some(n + 1),
+            _ => None,
+        }
+    });
+    hari.max().unwrap_or(1).clamp(1, MAKS_HARI)
+}
+
 pub fn minta_viral(teks: &str) -> bool {
     const VIRAL: [&str; 8] = ["viral", "hits", "hitz", "ngetren", "trending", "populer", "kekinian", "fyp"];
     teks.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|k| VIRAL.contains(&k))
 }
+
+pub const MAKS_HARI: u32 = 5;
 
 const SAMBUNG: &[&str] = &["terus", "trus", "lalu", "kemudian", "habis itu", "abis itu", "setelah itu"];
 

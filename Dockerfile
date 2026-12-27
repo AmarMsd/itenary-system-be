@@ -21,7 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && useradd --system aplikasi && install -d -o aplikasi /data
 COPY --from=server /app/target/release/itenary-ai /usr/local/bin/itenary-ai
 COPY --from=tampilan /app/dist /srv/dist
-ENV DIST_DIR=/srv/dist BERKAS_KUOTA=/data/kuota.json HOST_DENGAR=0.0.0.0 PORT=8080
+ENV DIST_DIR=/srv/dist BERKAS_KUOTA=/data/kuota.json DATA_DIR=/data/pribadi HOST_DENGAR=0.0.0.0 PORT=8080
 USER aplikasi
 EXPOSE 8080
 CMD ["itenary-ai"]

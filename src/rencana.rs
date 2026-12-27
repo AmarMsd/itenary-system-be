@@ -1,13 +1,16 @@
 //! Menyusun urutan perhentian dari posisi, jam, dan maksud pertanyaan.
+use crate::cuaca::Cuaca;
 use crate::data::{Jenis, PATOKAN, Tempat};
 use crate::geo::{self, Titik};
 use crate::tanya::Maksud;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const MAKS_PERHENTIAN: usize = 4;
 /// Dari pagi sampai senja butuh lebih banyak perhentian supaya tidak lama menunggu.
 const MAKS_PERHENTIAN_SEHARI: usize = 6;
 const BATAS_BAWAAN: i32 = 8 * 60;
+/// Lama satu hari dalam perjalanan beberapa hari.
+const BATAS_SEHARI: i32 = 12 * 60;
 /// Setelah ini rencana bawaan tidak lagi menambah perhentian.
 const BATAS_MALAM: i32 = 23 * 60 + 30;
 const MAKS_KM_SEKALI_JALAN: f64 = 35.0;
@@ -60,6 +63,24 @@ pub struct Perhentian {
     pub lokasi_perkiraan: bool,
     /// Nama dan alamat untuk dicari Google Maps.
     pub tujuan_maps: Option<String>,
+    /// Jam buka dan tutup dalam menit sejak awal hari berangkat, untuk menyusun ulang di jalan.
+    pub buka_menit: Option<i32>,
+    pub tutup_menit: Option<i32>,
+    #[serde(skip)]
+    pub tiba_menit: i32,
+    pub luar_ruang: bool,
+    pub cuaca: Option<Cuaca>,
+}
+
+/// Perjalanan kembali ke penginapan.
+#[derive(Clone, Debug, Serialize)]
+pub struct Pulang {
+    pub nama: String,
+    pub lat: f64,
+    pub lng: f64,
+    pub km: f64,
+    pub menit: i32,
+    pub tiba: String,
 }
 
 /// Tempat dari web yang belum ditemukan di peta.
@@ -73,6 +94,14 @@ pub struct TanpaTitik {
 
 #[derive(Debug, Serialize)]
 pub struct Rencana {
+    /// YYYY-MM-DD
+    pub tanggal: String,
+    pub pulang: Option<Pulang>,
+    /// Keinginan yang belum terpenuhi, untuk dicoba lagi di hari berikutnya.
+    #[serde(skip)]
+    pub belum: Vec<String>,
+    #[serde(skip)]
+    pub selesai_menit: i32,
     /// true bila `perhentian` adalah daftar untuk dipilih, masing-masing dihitung dari titik awal.
     pub pilihan: bool,
     pub tanpa_titik: Vec<TanpaTitik>,
@@ -148,6 +177,7 @@ struct Calon<'a> {
     tunggu: i32,
     durasi: i32,
     terbenam: Option<i32>,
+    buka: i32,
     tutup: i32,
     minat: Option<String>,
 }
@@ -182,6 +212,7 @@ fn susun_urut(
         Some(b) => mulai + b,
         // Kalau minta senja, hari tidak boleh berakhir sebelum matahari terbenam.
         None if ingin(maksud, "senja") && mulai <= *senja.end() => (mulai + BATAS_BAWAAN).clamp(terbenam + 150, BATAS_MALAM),
+        None if maksud.sehari_penuh => (mulai + BATAS_SEHARI).min(BATAS_MALAM),
         None => (mulai + BATAS_BAWAAN).min(BATAS_MALAM.max(mulai + 120)),
     };
 
@@ -193,7 +224,7 @@ fn susun_urut(
     let mut hasil: Vec<Perhentian> = Vec::new();
     let (mut total_km, mut total_menit) = (0.0, 0);
 
-    let sehari = ingin(maksud, "senja") && mulai < 11 * 60;
+    let sehari = (maksud.sehari_penuh || ingin(maksud, "senja")) && mulai < 11 * 60;
     let tahap = |k: &str| if urut { maksud.tahap(k) } else { 1 };
     // Permintaan yang tidak bisa dipenuhi pada gilirannya, supaya tahap berikutnya tetap jalan.
     let (mut gagal_tujuan, mut gagal_minat): (Vec<&String>, Vec<String>) = Default::default();
@@ -234,7 +265,7 @@ fn susun_urut(
                 if pergi > akhir {
                     return None;
                 }
-                let tutup = t.buka_selama(tiba, pergi, hari)?;
+                let (buka, tutup) = t.rentang_buka(tiba, pergi, hari)?;
                 let tujuan = sisa_tujuan.iter().any(|id| **id == t.id && giliran(id));
                 // Tempat senja disimpan sampai jamnya tiba.
                 let menunda = kejar_senja && !(t.senja && saat_senja);
@@ -288,7 +319,7 @@ fn susun_urut(
                         }
                     }
                 }
-                (nilai > -20.0 || (urut && diminta)).then_some(Calon { t, nilai, km, menit, tunggu, durasi, terbenam: terbenam_di_sini, tutup, minat })
+                (nilai > -20.0 || (urut && diminta)).then_some(Calon { t, nilai, km, menit, tunggu, durasi, terbenam: terbenam_di_sini, buka, tutup, minat })
             })
             .max_by(|a, b| a.nilai.total_cmp(&b.nilai));
 
@@ -345,6 +376,11 @@ fn susun_urut(
             sumber_web: None,
             lokasi_perkiraan: false,
             tujuan_maps: None,
+            buka_menit: (c.t.sumber_jam != "tidak_ada").then_some(c.buka),
+            tutup_menit: (c.t.sumber_jam != "tidak_ada").then_some(c.tutup),
+            tiba_menit: tiba,
+            luar_ruang: c.t.luar_ruang(),
+            cuaca: None,
         });
 
         sisa_tujuan.retain(|id| **id != c.t.id);
@@ -369,6 +405,10 @@ fn susun_urut(
     }
 
     let rencana = Rencana {
+        tanggal: String::new(),
+        pulang: None,
+        belum: sisa_minat,
+        selesai_menit: waktu,
         pilihan: false,
         tanpa_titik: vec![],
         garis: None,
@@ -398,7 +438,8 @@ pub fn pilih(asal: Asal, mulai: i32, hari: u32, maksud: &Maksud, lewati: &[Strin
             let km = geo::km_jalan(titik_asal, (t.lat, t.lng));
             let menit = geo::menit_jalan(km);
             let tiba = mulai + menit;
-            let tutup = t.buka_selama(tiba, tiba + MIN_SEMPAT, hari);
+            let rentang = t.rentang_buka(tiba, tiba + MIN_SEMPAT, hari);
+            let tutup = rentang.map(|(_, t)| t);
             let tak_pasti = t.sumber_jam == "tidak_ada";
             if tutup.is_none() && !tak_pasti {
                 return None;
@@ -432,6 +473,11 @@ pub fn pilih(asal: Asal, mulai: i32, hari: u32, maksud: &Maksud, lewati: &[Strin
                 sumber_web: None,
                 lokasi_perkiraan: t.sumber_titik == "alamat",
                 tujuan_maps: None,
+                buka_menit: rentang.filter(|_| !tak_pasti).map(|(b, _)| b),
+                tutup_menit: tutup.filter(|_| !tak_pasti),
+                tiba_menit: tiba,
+                luar_ruang: t.luar_ruang(),
+                cuaca: None,
             };
             Some((urutan, p))
         })
@@ -446,6 +492,10 @@ pub fn pilih(asal: Asal, mulai: i32, hari: u32, maksud: &Maksud, lewati: &[Strin
         }
     }
     Rencana {
+        tanggal: String::new(),
+        pulang: None,
+        belum: vec![],
+        selesai_menit: mulai,
         pilihan: true,
         tanpa_titik: vec![],
         garis: None,
@@ -486,7 +536,7 @@ impl Rencana {
             p.durasi = lama_kunjungan(t, tiba, p.terbenam);
             waktu = tiba + p.durasi;
             (p.km, p.km_kumulatif, p.menit, p.tunggu) = (bulat(km), bulat(total_km), menit, tunggu);
-            (p.tiba, p.berangkat) = (jam(tiba), jam(waktu));
+            (p.tiba, p.berangkat, p.tiba_menit) = (jam(tiba), jam(waktu), tiba);
             p.alasan = lengkapi(&p.alasan_utama, menit, &dari);
             dari = p.nama.clone();
             if t.sumber_jam != "tidak_ada" && t.buka_selama(tiba, waktu, hari).is_none() {
@@ -495,11 +545,111 @@ impl Rencana {
             }
         }
         self.selesai = jam(waktu);
+        self.selesai_menit = waktu;
         self.total_km = bulat(total_km);
         self.total_menit_jalan = total_menit;
         self.garis = Some(garis);
         keburu_tutup
     }
+
+    /// Menutup hari dengan kembali ke penginapan.
+    pub fn pasang_pulang(&mut self, ke: &Asal, km: f64, menit: i32) {
+        self.selesai_menit += menit;
+        self.selesai = jam(self.selesai_menit);
+        self.total_km = bulat(self.total_km + km);
+        self.total_menit_jalan += menit;
+        self.pulang = Some(Pulang { nama: ke.nama.clone(), lat: ke.lat, lng: ke.lng, km: bulat(km), menit, tiba: self.selesai.clone() });
+        let mut titik: Vec<Titik> = self.perhentian.iter().map(|p| (p.lat, p.lng)).collect();
+        titik.push((ke.lat, ke.lng));
+        self.maps_url = maps_url_titik((self.asal.lat, self.asal.lng), &titik);
+    }
+
+    pub fn perkirakan_pulang(&mut self, ke: &Asal) {
+        let dari = self.perhentian.last().map_or((self.asal.lat, self.asal.lng), |p| (p.lat, p.lng));
+        let km = geo::km_jalan(dari, (ke.lat, ke.lng));
+        self.pasang_pulang(ke, km, geo::menit_jalan(km));
+    }
+}
+
+/// Perhentian yang belum didatangi saat rencana disusun ulang di jalan.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Sisa {
+    pub id: String,
+    pub lat: f64,
+    pub lng: f64,
+    pub durasi: i32,
+    pub buka: Option<i32>,
+    pub tutup: Option<i32>,
+}
+
+impl Sisa {
+    fn sempat(&self, tiba: i32) -> bool {
+        self.buka.is_none_or(|b| tiba >= b) && self.tutup.is_none_or(|t| tiba + self.durasi.min(MIN_SEMPAT) <= t)
+    }
+}
+
+/// Urutan semula dipertahankan, kecuali urutan lain membuat lebih banyak tempat masih buka.
+pub fn urutkan_sisa(dari: Titik, mulai: i32, sisa: &[Sisa]) -> Vec<usize> {
+    let nilai = |urutan: &[usize]| {
+        let (mut posisi, mut waktu, mut telat) = (dari, mulai, 0);
+        for &i in urutan {
+            let s = &sisa[i];
+            waktu += geo::menit_jalan(geo::km_jalan(posisi, (s.lat, s.lng)));
+            telat += !s.sempat(waktu) as i32;
+            waktu += s.durasi;
+            posisi = (s.lat, s.lng);
+        }
+        (telat, waktu)
+    };
+    let semula: Vec<usize> = (0..sisa.len()).collect();
+    let awal = nilai(&semula);
+    // 7 perhentian berarti 5.040 urutan, masih seketika.
+    if awal.0 == 0 || sisa.len() > 7 {
+        return semula;
+    }
+    let mut terbaik = (awal, semula.clone());
+    acak_urutan(&mut semula.clone(), 0, &mut |u| {
+        let n = nilai(u);
+        if n.0 < terbaik.0.0 || (n.0 == terbaik.0.0 && terbaik.1 != semula && n.1 < terbaik.0.1) {
+            terbaik = (n, u.to_vec());
+        }
+    });
+    terbaik.1
+}
+
+fn acak_urutan(u: &mut [usize], i: usize, f: &mut impl FnMut(&[usize])) {
+    if i == u.len() {
+        return f(u);
+    }
+    for j in i..u.len() {
+        u.swap(i, j);
+        acak_urutan(u, i + 1, f);
+        u.swap(i, j);
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Baru {
+    pub id: String,
+    pub km: f64,
+    pub menit: i32,
+    pub tiba: String,
+    pub berangkat: String,
+    /// false bila sudah tutup atau hampir tutup saat tiba.
+    pub sempat: bool,
+}
+
+/// Jam baru untuk `sisa` yang sudah berurutan.
+pub fn jadwal_sisa(mulai: i32, sisa: &[&Sisa], ruas: &[(f64, i32)]) -> Vec<Baru> {
+    let mut waktu = mulai;
+    sisa.iter()
+        .zip(ruas)
+        .map(|(s, (km, menit))| {
+            let tiba = waktu + menit;
+            waktu = tiba + s.durasi;
+            Baru { id: s.id.clone(), km: bulat(*km), menit: *menit, tiba: jam(tiba), berangkat: jam(waktu), sempat: s.sempat(tiba) }
+        })
+        .collect()
 }
 
 fn bulat(km: f64) -> f64 {
@@ -548,13 +698,17 @@ pub fn cari_maps(teks: &str) -> String {
 
 /// Tautan resmi Google Maps, tidak butuh API key.
 fn maps_url(asal: Titik, hasil: &[Perhentian]) -> String {
-    let Some((akhir, antara)) = hasil.split_last() else { return String::new() };
+    maps_url_titik(asal, &hasil.iter().map(|p| (p.lat, p.lng)).collect::<Vec<_>>())
+}
+
+fn maps_url_titik(asal: Titik, titik: &[Titik]) -> String {
+    let Some((akhir, antara)) = titik.split_last() else { return String::new() };
     let mut url = format!(
         "https://www.google.com/maps/dir/?api=1&travelmode=driving&origin={},{}&destination={},{}",
-        asal.0, asal.1, akhir.lat, akhir.lng
+        asal.0, asal.1, akhir.0, akhir.1
     );
     if !antara.is_empty() {
-        let w: Vec<String> = antara.iter().map(|p| format!("{},{}", p.lat, p.lng)).collect();
+        let w: Vec<String> = antara.iter().map(|p| format!("{},{}", p.0, p.1)).collect();
         url += &format!("&waypoints={}", w.join("%7C"));
     }
     url

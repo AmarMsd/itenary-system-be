@@ -61,15 +61,26 @@ pub fn menit(jam: &str) -> Option<i32> {
 }
 
 impl Tempat {
+    /// Kunjungannya terganggu bila hujan.
+    pub fn luar_ruang(&self) -> bool {
+        const DALAM: [&str; 5] = ["museum", "belanja", "oleh-oleh", "pasar", "bangunan bersejarah"];
+        self.jenis == Jenis::Wisata && !self.tag.iter().any(|t| DALAM.contains(&t.as_str()))
+    }
+
     /// Jam tutup (menit) bila tempat buka sepanjang `dari..=sampai`.
     /// Menit boleh melewati 1440 untuk rencana yang menyeberang tengah malam.
     pub fn buka_selama(&self, dari: i32, sampai: i32, hari: u32) -> Option<i32> {
+        self.rentang_buka(dari, sampai, hari).map(|(_, tutup)| tutup)
+    }
+
+    /// Seperti `buka_selama`, beserta jam bukanya.
+    pub fn rentang_buka(&self, dari: i32, sampai: i32, hari: u32) -> Option<(i32, i32)> {
         if let Some(jadwal) = &self.jadwal {
             let awal_hari = (hari as i32 - 1) * 1440;
             return jadwal.iter().find_map(|(b, t)| {
                 [-10080, 0, 10080].into_iter().find_map(|geser| {
                     let (b, t) = (b + geser - awal_hari, t + geser - awal_hari);
-                    (dari >= b && sampai <= t).then_some(t)
+                    (dari >= b && sampai <= t).then_some((b, t))
                 })
             });
         }
@@ -82,7 +93,7 @@ impl Tempat {
         (-1..=1).find_map(|geser: i32| {
             let hari_jadwal = (hari as i32 - 1 + geser).rem_euclid(7) as u32 + 1;
             let (b, t) = (buka + geser * 1440, tutup + geser * 1440);
-            (!self.libur.contains(&hari_jadwal) && dari >= b && sampai <= t).then_some(t)
+            (!self.libur.contains(&hari_jadwal) && dari >= b && sampai <= t).then_some((b, t))
         })
     }
 }

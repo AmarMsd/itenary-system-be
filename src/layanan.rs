@@ -1,12 +1,16 @@
 //! Menggabungkan Claude, Geoapify, dan data contoh. Setiap layanan yang gagal punya cadangan.
+use crate::aktivitas::Pelapor;
+use crate::cuaca::{self, Peramal};
+use crate::simpan::{StatusTempat, TempatSimpan};
 use crate::claude::{Bacaan, Bentuk, Claude, Kategori, Keinginan, TempatViral, Tujuan};
 use crate::data::{self, Jenis, Tempat};
 use crate::geo::{self, Titik};
 use crate::geoapify::{self, Cari, Geoapify, Rute};
 use crate::kuota::{Kuota, Layanan};
-use crate::rencana::{self, Asal, Rencana, TanpaTitik};
+use crate::rencana::{self, Asal, Rencana, Sisa, TanpaTitik};
 use crate::tanya::{self, Maksud};
 use chrono::{Datelike, Days, NaiveDate};
+use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, hash::Hash, sync::Mutex};
 
 /// Paket gratis Geoapify menerima 5 permintaan per detik.
@@ -28,6 +32,33 @@ pub struct Aplikasi {
     pub geoapify: Option<Geoapify>,
     pub kuota: Kuota,
     pub ingatan: Ingatan,
+    pub peramal: Peramal,
+    pub keadaan: Keadaan,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Pihak {
+    Claude,
+    Peta,
+    Cuaca,
+    Simpanan,
+}
+
+/// Galat terakhir tiap layanan, kosong bila panggilan terakhirnya berhasil.
+#[derive(Default)]
+pub struct Keadaan(Mutex<HashMap<Pihak, String>>);
+
+impl Keadaan {
+    pub fn catat(&self, pihak: Pihak, galat: Option<&str>) {
+        let mut k = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match galat {
+            Some(g) => k.insert(pihak, g.to_string()),
+            None => k.remove(&pihak),
+        };
+    }
+    pub fn galat(&self, pihak: Pihak) -> Option<String> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).get(&pihak).cloned()
+    }
 }
 
 /// Jawaban yang sudah dibayar, supaya tombol Lewati tidak menagih lagi.
@@ -67,15 +98,34 @@ pub struct Galat {
     pub pesan: String,
 }
 
+#[derive(Clone)]
 pub struct Permintaan<'a> {
     pub pertanyaan: &'a str,
     pub lokasi: Option<Titik>,
     /// GPS sudah dicoba dan gagal, jadi pusat kota boleh dipakai.
     pub tanpa_gps: bool,
     pub jam_mulai: Option<i32>,
-    pub lewati: &'a [String],
+    pub lewati: Vec<String>,
     pub kini: i32,
+    /// Hari ini.
     pub tanggal: NaiveDate,
+    /// Lama perjalanan. Kosong berarti dibaca dari pertanyaan.
+    pub hari: Option<u32>,
+    /// Tempat pulang tiap malam, sekaligus titik berangkat hari berikutnya.
+    pub penginapan: Option<Asal>,
+    pub hindari_hujan: bool,
+    pub tersimpan: &'a [TempatSimpan],
+    pub pelapor: &'a Pelapor,
+    /// Diisi untuk hari kedua dan seterusnya.
+    pub asal_tetap: Option<Asal>,
+    pub awalan: String,
+}
+
+impl Permintaan<'_> {
+    fn lapor(&self, teks: &str) {
+        let teks = if self.awalan.is_empty() { teks.to_string() } else { format!("{}{}", self.awalan, teks.to_lowercase()) };
+        self.pelapor.mulai(teks);
+    }
 }
 
 struct Waktu {
@@ -84,6 +134,7 @@ struct Waktu {
     hari: u32,
     /// Hari ke berapa dalam setahun, untuk jam matahari terbenam.
     hari_ke: u32,
+    tanggal: NaiveDate,
 }
 
 fn galat(kode: &'static str, pesan: impl Into<String>) -> Galat {
@@ -116,47 +167,139 @@ fn nama_hari(t: NaiveDate) -> &'static str {
 }
 
 impl Aplikasi {
-    pub async fn rekomendasi(&self, p: &Permintaan<'_>) -> Result<Rencana, Galat> {
+    /// Satu rencana untuk tiap hari. Daftar pilihan selalu satu.
+    pub async fn cari(&self, p: &Permintaan<'_>) -> Result<Vec<Rencana>, Galat> {
         let mut catatan = Vec::new();
-        let bacaan = match self.baca(p, &mut catatan).await {
+        p.pelapor.mulai("Memahami pertanyaanmu");
+        let mut bacaan = match self.baca(p, &mut catatan).await {
             Some(b) => b,
             None => self.bacaan_kata_kunci(p),
         };
+        if catatan.is_empty() {
+            p.pelapor.hasil(ringkas(&bacaan));
+        } else {
+            p.pelapor.masalah("Asisten pintar tidak tersedia, jadi dibaca dari kata kuncinya");
+        }
 
-        let tanggal = bacaan
+        let berangkat = bacaan
             .tanggal
             .as_deref()
             .and_then(|t| NaiveDate::parse_from_str(t, "%Y-%m-%d").ok())
             .filter(|t| (0..=MAKS_HARI_KE_DEPAN).contains(&(*t - p.tanggal).num_days()))
             .unwrap_or(p.tanggal);
-        let hari_lain = tanggal != p.tanggal;
-        let waktu = Waktu {
-            mulai: p
-                .jam_mulai
-                .or_else(|| bacaan.jam_mulai.as_deref().and_then(data::menit).filter(|m| *m < 1440))
-                // Untuk hari lain, jam sekarang tidak ada artinya.
-                .unwrap_or(if hari_lain { 8 * 60 } else { p.kini }),
-            hari: tanggal.weekday().number_from_monday(),
-            hari_ke: tanggal.ordinal(),
-        };
+        let diminta = p.hari.unwrap_or_else(|| tanya::jumlah_hari(p.pertanyaan)).clamp(1, tanya::MAKS_HARI);
+        if diminta > 1 {
+            // Meminta beberapa hari berarti meminta rencana, bukan daftar.
+            bacaan.bentuk = Bentuk::Perjalanan;
+        }
+        let jumlah = if memilih(&bacaan) { 1 } else { diminta };
 
+        let jam_diminta = p.jam_mulai.or_else(|| bacaan.jam_mulai.as_deref().and_then(data::menit).filter(|m| *m < 1440));
+        // Rencana beberapa hari yang diminta sore atau malam dimulai besok pagi.
+        let sudah_sore = jumlah > 1 && jam_diminta.is_none() && berangkat == p.tanggal && p.kini >= 17 * 60;
+        let berangkat = if sudah_sore { berangkat.checked_add_days(Days::new(1)).unwrap_or(berangkat) } else { berangkat };
+
+        let mut hasil: Vec<Rencana> = Vec::new();
+        for ke in 0..jumlah {
+            let mut b = bacaan.clone();
+            let mut p = p.clone();
+            let tanggal = berangkat.checked_add_days(Days::new(ke as u64)).unwrap_or(berangkat);
+            if jumlah > 1 {
+                b.batas_menit = None;
+                p.awalan = format!("Hari {}: ", ke + 1);
+            }
+            if let Some(kemarin) = hasil.last() {
+                // Yang sudah didapat tidak dicari lagi, dan malamnya kembali ke titik semula atau penginapan.
+                b.keinginan.retain(|k| kemarin.belum.contains(&nama_minat(k)));
+                b.viral = false;
+                p.lewati.extend(hasil.iter().flat_map(|r| r.perhentian.iter().map(|x| x.id.clone())));
+                p.asal_tetap = p.penginapan.clone().or(Some(hasil[0].asal.clone()));
+            }
+            let mulai = match jam_diminta.filter(|_| ke == 0) {
+                Some(jam) => jam,
+                // Untuk hari lain, jam sekarang tidak ada artinya.
+                None if tanggal != p.tanggal => 8 * 60,
+                None if jumlah > 1 => p.kini.max(8 * 60),
+                None => p.kini,
+            };
+            let waktu = Waktu { mulai, hari: tanggal.weekday().number_from_monday(), hari_ke: tanggal.ordinal(), tanggal };
+            let mut r = self.sehari_dengan_cuaca(&mut p, &b, &waktu).await?;
+            r.tanggal = tanggal.to_string();
+            r.hari_berangkat = (tanggal != p.tanggal || jumlah > 1)
+                .then(|| format!("{} {} {}", nama_hari(tanggal), tanggal.day(), BULAN[tanggal.month0() as usize]));
+            r.peringatan.splice(0..0, catatan.drain(..));
+            hasil.push(r);
+        }
+        // Tujuan yang tidak muat di satu hari tetapi masuk hari lain bukan masalah.
+        let semua: Vec<String> = hasil.iter().flat_map(|r| r.perhentian.iter().map(|x| x.nama.clone())).collect();
+        for r in &mut hasil {
+            r.peringatan.retain(|w| !semua.iter().any(|n| w.starts_with(n.as_str()) && w.contains("tidak masuk rencana")));
+        }
+        Ok(hasil)
+    }
+
+    async fn sehari_dengan_cuaca(&self, p: &mut Permintaan<'_>, b: &Bacaan, w: &Waktu) -> Result<Rencana, Galat> {
+        let mut r = self.sehari(p, b, w).await?;
+        if r.pilihan || r.perhentian.is_empty() || (w.tanggal - p.tanggal).num_days() > cuaca::MAKS_HARI {
+            return Ok(r);
+        }
+        let mut diganti: Vec<String> = Vec::new();
+        for putaran in 0..3 {
+            p.lapor("Mengecek cuaca");
+            let titik: Vec<_> = r.perhentian.iter().map(|x| ((x.lat, x.lng), x.tiba_menit)).collect();
+            let ramalan = match self.peramal.ramal(&titik, w.tanggal).await {
+                Ok(c) => c,
+                Err(e) => {
+                    self.keadaan.catat(Pihak::Cuaca, Some(&e));
+                    p.pelapor.masalah(e);
+                    break;
+                }
+            };
+            self.keadaan.catat(Pihak::Cuaca, None);
+            for (x, c) in r.perhentian.iter_mut().zip(ramalan) {
+                x.cuaca = c;
+            }
+            let basah: Vec<_> = r.perhentian.iter().filter(|x| x.luar_ruang && x.cuaca.as_ref().is_some_and(|c| c.hujan)).collect();
+            p.pelapor.hasil(match basah.len() {
+                0 => "Tidak ada hujan yang mengganggu".to_string(),
+                n => format!("Diperkirakan hujan di {n} tempat terbuka"),
+            });
+            if !p.hindari_hujan || basah.is_empty() || putaran == 2 {
+                break;
+            }
+            diganti.extend(basah.iter().map(|x| x.nama.clone()));
+            p.lewati.extend(basah.iter().map(|x| x.id.clone()));
+            r = self.sehari(p, b, w).await?;
+        }
+        if !diganti.is_empty() {
+            r.peringatan.insert(0, format!("{} dilewati karena diperkirakan hujan", diganti.join(", ")));
+        }
+        Ok(r)
+    }
+
+    async fn sehari(&self, p: &Permintaan<'_>, bacaan: &Bacaan, waktu: &Waktu) -> Result<Rencana, Galat> {
+        let mut catatan = Vec::new();
         let mut hasil = match &self.geoapify {
-            Some(g) => match self.dengan_geoapify(g, p, &bacaan, &waktu, &mut catatan).await {
+            Some(g) => match self.dengan_geoapify(g, p, bacaan, waktu, &mut catatan).await {
                 Err(e) if e.kode == "peta" => {
+                    self.keadaan.catat(Pihak::Peta, Some(&e.pesan));
+                    p.pelapor.masalah("Layanan peta bermasalah, mencoba data contoh");
                     // Data contoh hanya masuk akal bila posisinya memang di sekitar Jogja.
                     catatan.clear();
-                    let Ok(r) = self.dengan_contoh(p, &bacaan, &waktu, &mut catatan) else { return Err(e) };
+                    let Ok(r) = self.dengan_contoh(p, bacaan, waktu, &mut catatan) else { return Err(e) };
                     catatan.insert(0, format!("{}. Sementara memakai data contoh", e.pesan));
+                    r
+                }
+                Ok(r) => {
+                    self.keadaan.catat(Pihak::Peta, None);
                     r
                 }
                 lain => lain?,
             },
-            None => self.dengan_contoh(p, &bacaan, &waktu, &mut catatan)?,
+            None => self.dengan_contoh(p, bacaan, waktu, &mut catatan)?,
         };
         catatan.append(&mut hasil.peringatan);
         hasil.peringatan = catatan;
-        hasil.hari_berangkat =
-            hari_lain.then(|| format!("{} {} {}", nama_hari(tanggal), tanggal.day(), BULAN[tanggal.month0() as usize]));
         Ok(hasil)
     }
 
@@ -178,10 +321,12 @@ impl Aplikasi {
         };
         match hasil {
             Ok(b) => {
+                self.keadaan.catat(Pihak::Claude, None);
                 self.ingatan.bacaan.simpan(kunci, b.clone());
                 Some(b)
             }
             Err(e) => {
+                self.keadaan.catat(Pihak::Claude, Some(&e));
                 catatan.push(format!("{e}. Pertanyaan dibaca dengan kata kunci"));
                 None
             }
@@ -217,6 +362,7 @@ impl Aplikasi {
 
     fn dengan_contoh(&self, p: &Permintaan<'_>, b: &Bacaan, w: &Waktu, catatan: &mut Vec<String>) -> Result<Rencana, Galat> {
         let mut m = maksud_dasar(b);
+        m.sehari_penuh = !p.awalan.is_empty();
         if b.viral {
             catatan.push("Info tempat viral butuh Geoapify dan Claude. Ini daftar biasa".into());
         }
@@ -224,6 +370,7 @@ impl Aplikasi {
             return Err(galat("luar_jangkauan", format!("Data contoh baru mencakup Jogja, belum {k}")));
         }
         let asal = match (&b.posisi, p.lokasi) {
+            _ if p.asal_tetap.is_some() => p.asal_tetap.clone().expect("sudah diperiksa"),
             // Posisi yang ditulis lebih jelas maksudnya daripada GPS.
             (Some(nama), _) => {
                 let Some((_, nama, t)) = tanya::kenali(nama, &self.contoh) else {
@@ -253,9 +400,17 @@ impl Aplikasi {
         m.hindari = self.hindari(b, &self.contoh);
         m.terbenam = Some(geo::terbenam((asal.lat, asal.lng), w.hari_ke));
         if memilih(b) {
-            return Ok(rencana::pilih(asal, w.mulai, w.hari, &m, p.lewati, &self.contoh));
+            return Ok(rencana::pilih(asal, w.mulai, w.hari, &m, &p.lewati, &self.contoh));
         }
-        Ok(rencana::susun(asal, w.mulai, w.hari, &m, p.lewati, &self.contoh))
+        p.lapor("Menyusun urutan perjalanan");
+        let (mut tempat, mut lewati) = (self.contoh.clone(), p.lewati.clone());
+        selera(p, &m, (asal.lat, asal.lng), &mut tempat, &mut lewati);
+        let mut r = rencana::susun(asal, w.mulai, w.hari, &m, &lewati, &tempat);
+        if let Some(ke) = p.penginapan.as_ref().filter(|_| !r.perhentian.is_empty()) {
+            r.perkirakan_pulang(ke);
+        }
+        p.pelapor.hasil(format!("{} perhentian", r.perhentian.len()));
+        Ok(r)
     }
 
     fn hindari(&self, b: &Bacaan, tempat: &[Tempat]) -> Vec<String> {
@@ -291,6 +446,7 @@ impl Aplikasi {
         w: &Waktu,
         catatan: &mut Vec<String>,
     ) -> Result<Rencana, Galat> {
+        p.lapor("Mencari titik awalmu");
         let kota: Option<(String, Titik)> = match &b.kota {
             None => None,
             Some(k) if di_jogja(k) => Some(("Jogja".into(), JOGJA)),
@@ -303,6 +459,7 @@ impl Aplikasi {
             _ => nama.to_string(),
         };
         let asal = match (&b.posisi, gps, &kota) {
+            _ if p.asal_tetap.is_some() => p.asal_tetap.clone().expect("sudah diperiksa"),
             (Some(nama), ..) => {
                 let dikenal = tanya::kenali(nama, &self.contoh).filter(|_| rencana::dalam_jangkauan(dekat));
                 let (nama, t) = match dikenal {
@@ -327,7 +484,9 @@ impl Aplikasi {
             _ => return Err(butuh_lokasi()),
         };
         let pusat = (asal.lat, asal.lng);
+        p.pelapor.hasil(asal.nama.clone());
         let mut m = maksud_dasar(b);
+        m.sehari_penuh = !p.awalan.is_empty();
         m.terbenam = Some(geo::terbenam(pusat, w.hari_ke));
 
         // Data contoh sudah dipilih dan jamnya lebih lengkap, jadi didahulukan di sekitar Jogja.
@@ -349,28 +508,37 @@ impl Aplikasi {
 
         let mut viral = None;
         if b.viral {
+            p.lapor("Mencari info tempat viral di web");
             match self.viral(g, p, b, pusat).await {
                 Ok(v) if v.is_empty() => catatan.push("Tidak ada info tempat viral di sekitar sini. Ini daftar biasa".into()),
-                Ok(v) => viral = Some(v),
-                Err(e) => catatan.push(format!("{e}. Info viral tidak tersedia, jadi ini daftar biasa")),
+                Ok(v) => {
+                    p.pelapor.hasil(format!("{} tempat disebut di web", v.len()));
+                    viral = Some(v)
+                }
+                Err(e) => {
+                    p.pelapor.masalah(e.clone());
+                    catatan.push(format!("{e}. Info viral tidak tersedia, jadi ini daftar biasa"))
+                }
             }
         }
         if memilih(b) {
             let mut hasil = match viral {
                 Some(v) => self.pilihan_viral(asal, w, p, b, &v),
                 None => {
+                    p.lapor("Mencari yang kamu minta di sekitar");
                     self.cari_semua(g, p, pusat, &pencarian(b, false), &mut tempat).await?;
                     m.hindari = self.hindari(b, &tempat);
-                    let sedikit = rencana::pilih(asal.clone(), w.mulai, w.hari, &m, p.lewati, &tempat);
+                    let sedikit = rencana::pilih(asal.clone(), w.mulai, w.hari, &m, &p.lewati, &tempat);
                     if b.dekat && sedikit.perhentian.len() < 3 {
                         self.cari_semua(g, p, pusat, &pencarian(&Bacaan { dekat: false, ..b.clone() }, false), &mut tempat).await?;
-                        rencana::pilih(asal, w.mulai, w.hari, &m, p.lewati, &tempat)
+                        rencana::pilih(asal, w.mulai, w.hari, &m, &p.lewati, &tempat)
                     } else {
                         sedikit
                     }
                 }
             };
             hasil.sumber = "geoapify";
+            p.pelapor.hasil(format!("{} pilihan", hasil.perhentian.len() + hasil.tanpa_titik.len()));
             return Ok(hasil);
         }
         // Untuk perjalanan, tempat viral ikut dipertimbangkan dan lebih diutamakan.
@@ -378,11 +546,15 @@ impl Aplikasi {
             t.bobot = 12.0;
             gabung(&mut tempat, t);
         }
+        p.lapor("Mencari tempat wisata dan makan di sekitar");
         self.cari_semua(g, p, pusat, &pencarian(b, true), &mut tempat).await?;
+        p.pelapor.hasil(format!("{} tempat ditemukan", tempat.len()));
         m.hindari = self.hindari(b, &tempat);
 
         // Waktu tempuh asli sering lebih lama. Bila ada yang keburu tutup, susun lagi dengan waktu itu.
-        let mut lewati = p.lewati.to_vec();
+        let mut lewati = p.lewati.clone();
+        selera(p, &m, pusat, &mut tempat, &mut lewati);
+        p.lapor("Menyusun urutan dan menghitung waktu di jalan");
         let mut terbaik: Option<(usize, Rencana)> = None;
         for putaran in 0..MAKS_SUSUN {
             let mut hasil = rencana::susun(asal.clone(), w.mulai, w.hari, &m, &lewati, &tempat);
@@ -393,6 +565,7 @@ impl Aplikasi {
             }
             let mut titik = vec![pusat];
             titik.extend(hasil.perhentian.iter().map(|x| (x.lat, x.lng)));
+            titik.extend(p.penginapan.iter().map(|x| (x.lat, x.lng)));
             let r = match self.rute(g, &titik, p).await {
                 Ok(r) => r,
                 Err(e) if e == geoapify::TAK_TERCAPAI && putaran + 1 < MAKS_SUSUN => {
@@ -417,8 +590,15 @@ impl Aplikasi {
                 }
             };
             let perkiraan = hasil.total_menit_jalan as f64 / (1.0 + m.lambat);
+            let jumlah_ruas = hasil.perhentian.len();
+            let r_menit: Vec<i32> = r.ruas.iter().take(jumlah_ruas).map(|x| x.1).collect();
+            let ruas_pulang = p.penginapan.as_ref().and(r.ruas.last().copied());
             let tutup = hasil.pakai_rute(&r.ruas, r.garis, w.mulai, w.hari, &tempat);
-            m.lambat = m.lambat.max(hasil.total_menit_jalan as f64 / perkiraan.max(1.0) * 1.1 - 1.0).min(2.0);
+            if let Some((ke, (km, menit))) = p.penginapan.as_ref().zip(ruas_pulang) {
+                hasil.pasang_pulang(ke, km, menit);
+            }
+            let nyata: i32 = r_menit.iter().sum();
+            m.lambat = m.lambat.max(nyata as f64 / perkiraan.max(1.0) * 1.1 - 1.0).min(2.0);
             if putaran > 0 {
                 // Waktunya sudah disesuaikan dan tetap tidak sempat, jadi tempat selingan dilepas.
                 lewati.extend(tutup.iter().filter(|id| !m.tujuan.contains(id)).cloned());
@@ -431,7 +611,62 @@ impl Aplikasi {
                 break;
             }
         }
-        Ok(terbaik.expect("minimal satu putaran").1)
+        let mut hasil = terbaik.expect("minimal satu putaran").1;
+        if hasil.pulang.is_none()
+            && let Some(ke) = p.penginapan.as_ref().filter(|_| !hasil.perhentian.is_empty())
+        {
+            hasil.perkirakan_pulang(ke);
+        }
+        p.pelapor.hasil(format!("{} perhentian, {} km", hasil.perhentian.len(), hasil.total_km.to_string().replace('.', ",")));
+        Ok(hasil)
+    }
+
+    /// Tempat yang dibutuhkan di jalan, dari yang terdekat. Tidak memakai Claude.
+    pub async fn kebutuhan(&self, k: Kebutuhan, p: &Permintaan<'_>) -> Result<Rencana, Galat> {
+        let g = self.geoapify.as_ref().ok_or_else(|| galat("peta", "Fitur ini butuh API key Geoapify"))?;
+        let t = p.lokasi.ok_or_else(butuh_lokasi)?;
+        let (kategori, label) = k.cari();
+        p.lapor(&format!("Mencari {} terdekat", k.dalam_kalimat()));
+        let c = |radius_m| Cari { kategori, nama: None, syarat: None, tanpa_nama: Some(label), tag: vec![], senja: false, radius_m, jumlah: 20 };
+        let mut tempat = Vec::new();
+        let mut hasil = self.cari_semua(g, p, t, &[c(5000)], &mut tempat).await;
+        if hasil.is_ok() && tempat.len() < 3 {
+            hasil = self.cari_semua(g, p, t, &[c(30000)], &mut tempat).await;
+        }
+        self.keadaan.catat(Pihak::Peta, hasil.as_ref().err().map(|e| e.pesan.as_str()));
+        hasil?;
+        for x in &mut tempat {
+            let daerah = x.catatan.split_once(" di ").map(|(_, d)| format!(" di {d}")).unwrap_or_default();
+            x.catatan = format!("{label}{daerah}");
+        }
+        let m = Maksud { dekat: true, ..Default::default() };
+        let hari = p.tanggal.weekday().number_from_monday();
+        let mut r = rencana::pilih(rencana::asal_gps(t), p.kini, hari, &m, &p.lewati, &tempat);
+        (r.sumber, r.tanggal) = ("geoapify", p.tanggal.to_string());
+        p.pelapor.hasil(format!("{} ditemukan", r.perhentian.len()));
+        Ok(r)
+    }
+
+    /// Menghitung ulang sisa perjalanan dari posisi dan jam sekarang.
+    pub async fn susun_ulang(&self, dari: Titik, mulai: i32, sisa: &[Sisa], pulang: Option<Titik>, p: &Permintaan<'_>) -> SusunUlang {
+        let urutan = rencana::urutkan_sisa(dari, mulai, sisa);
+        let terurut: Vec<&Sisa> = urutan.iter().map(|i| &sisa[*i]).collect();
+        let mut titik = vec![dari];
+        titik.extend(terurut.iter().map(|s| (s.lat, s.lng)).chain(pulang));
+        let asli = match &self.geoapify {
+            Some(g) if titik.len() > 1 => self.rute(g, &titik, p).await.map_err(|e| eprintln!("Susun ulang memakai perkiraan: {e}")).ok(),
+            _ => None,
+        };
+        let perkiraan = asli.is_none();
+        let ruas = asli.map_or_else(
+            || titik.windows(2).map(|w| geo::km_jalan(w[0], w[1])).map(|km| (km, geo::menit_jalan(km))).collect::<Vec<_>>(),
+            |r| r.ruas,
+        );
+        SusunUlang {
+            urutan_berubah: urutan.windows(2).any(|w| w[0] > w[1]),
+            perhentian: rencana::jadwal_sisa(mulai, &terurut, &ruas),
+            perkiraan,
+        }
     }
 
     async fn cari_semua(&self, g: &Geoapify, p: &Permintaan<'_>, pusat: Titik, daftar: &[Cari], tempat: &mut Vec<Tempat>) -> Result<(), Galat> {
@@ -525,7 +760,7 @@ impl Aplikasi {
         }
         // Jenisnya sudah disaring Claude, jadi minat tidak diperiksa lagi.
         let m = Maksud { dekat: b.dekat, hindari: self.hindari(b, &tempat), ..Default::default() };
-        let mut hasil = rencana::pilih(asal, w.mulai, w.hari, &m, p.lewati, &tempat);
+        let mut hasil = rencana::pilih(asal, w.mulai, w.hari, &m, &p.lewati, &tempat);
         for h in &mut hasil.perhentian {
             let Some((v, _)) = viral.iter().find(|(v, _)| v.nama == h.nama) else { continue };
             h.sumber_web = Some(v.sumber.clone());
@@ -554,6 +789,81 @@ impl Aplikasi {
         let r = g.rute(titik).await?;
         self.ingatan.rute.simpan(kunci, r.clone());
         Ok(r)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kebutuhan {
+    Spbu,
+    Masjid,
+    Atm,
+    Toilet,
+    Bengkel,
+    Apotek,
+    RumahSakit,
+    Penginapan,
+}
+
+impl Kebutuhan {
+    fn cari(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Spbu => ("service.vehicle.fuel", "SPBU"),
+            Self::Masjid => ("religion.place_of_worship.islam", "Masjid"),
+            Self::Atm => ("service.financial.atm", "ATM"),
+            Self::Toilet => ("amenity.toilet", "Toilet"),
+            Self::Bengkel => ("service.vehicle.repair", "Bengkel"),
+            Self::Apotek => ("healthcare.pharmacy", "Apotek"),
+            Self::RumahSakit => ("healthcare.hospital", "Rumah sakit"),
+            Self::Penginapan => ("accommodation", "Penginapan"),
+        }
+    }
+
+    pub fn dalam_kalimat(self) -> String {
+        let label = self.cari().1;
+        // Singkatan tetap huruf besar.
+        if matches!(self, Self::Spbu | Self::Atm) { label.into() } else { label.to_lowercase() }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct SusunUlang {
+    perhentian: Vec<rencana::Baru>,
+    urutan_berubah: bool,
+    /// Rute asli tidak tersedia, jadi waktunya dihitung dari jarak lurus.
+    perkiraan: bool,
+}
+
+/// Kalimat singkat tentang apa yang dipahami dari pertanyaan.
+fn ringkas(b: &Bacaan) -> String {
+    let mut isi: Vec<String> = b.tujuan.iter().map(|t| t.nama.clone()).collect();
+    isi.extend(b.keinginan.iter().map(nama_minat).filter(|n| !n.is_empty()));
+    if b.viral {
+        isi.push("yang sedang viral".into());
+    }
+    if isi.is_empty() { "Rute terbaik dari posisimu".into() } else { format!("Kamu mencari {}", isi.join(", ")) }
+}
+
+/// Memakai tempat tersimpan: yang sudah pernah dilewati, yang diinginkan dan disukai didahulukan.
+fn selera(p: &Permintaan<'_>, m: &Maksud, pusat: Titik, tempat: &mut Vec<Tempat>, lewati: &mut Vec<String>) {
+    for s in p.tersimpan {
+        let sama = |t: &Tempat| t.id == s.id || (geo::km_lurus((t.lat, t.lng), (s.lat, s.lng)) < 0.3 && t.nama.eq_ignore_ascii_case(&s.nama));
+        let ada = tempat.iter().position(sama);
+        let suka = s.nilai >= 4;
+        match (s.status, ada) {
+            (StatusTempat::Pernah, Some(i)) if !suka => {
+                if !m.tujuan.contains(&tempat[i].id) {
+                    lewati.push(tempat[i].id.clone());
+                }
+            }
+            (StatusTempat::Pernah, Some(i)) => tempat[i].bobot += 2.0,
+            (StatusTempat::Ingin, Some(i)) => tempat[i].bobot += 6.0,
+            (StatusTempat::Ingin, None) if geo::km_lurus(pusat, (s.lat, s.lng)) <= KM_KOTA => {
+                let v = TempatViral { nama: s.nama.clone(), jenis: s.jenis, alamat: String::new(), alasan: s.catatan.clone(), sumber: String::new() };
+                tempat.push(Tempat { id: s.id.clone(), sumber_titik: "tersimpan".into(), bobot: 14.0, ..perkiraan(&v, (s.lat, s.lng)) });
+            }
+            _ => {}
+        }
     }
 }
 
@@ -690,7 +1000,7 @@ fn pencarian(b: &Bacaan, pengisi: bool) -> Vec<Cari> {
         if cocok_senja && k.kategori != Kategori::Senja {
             semua_tag.push("senja".into());
         }
-        let c = Cari { kategori, nama, syarat, tag: semua_tag, senja: cocok_senja, radius_m: radius(60000), jumlah: 40 };
+        let c = Cari { kategori, nama, syarat, tanpa_nama: None, tag: semua_tag, senja: cocok_senja, radius_m: radius(60000), jumlah: 40 };
         if !daftar.contains(&c) {
             daftar.push(c);
         }
@@ -700,6 +1010,7 @@ fn pencarian(b: &Bacaan, pengisi: bool) -> Vec<Cari> {
         kategori,
         nama: None,
         syarat: None,
+        tanpa_nama: None,
         tag: if jenis == Jenis::Makan { vec!["makan".into()] } else { vec![] },
         senja: false,
         radius_m: radius(radius_m),
@@ -742,19 +1053,27 @@ mod uji {
 
     #[test]
     fn pilihan_restoran_hanya_berisi_tempat_makan() {
-        let app = Aplikasi { contoh: data::muat(), claude: None, geoapify: None, kuota: Kuota::baru(None, 1, 1), ingatan: Default::default() };
+        let app = Aplikasi { contoh: data::muat(), claude: None, geoapify: None, kuota: Kuota::baru(None, 1, 1), ingatan: Default::default(), peramal: Peramal::baru(None).unwrap(), keadaan: Default::default() };
+        let pelapor = Pelapor::default();
         let p = Permintaan {
             pertanyaan: "restoran terdekat",
             lokasi: Some(JOGJA),
             tanpa_gps: false,
             jam_mulai: None,
-            lewati: &[],
+            lewati: vec![],
             kini: 12 * 60,
             tanggal: NaiveDate::from_ymd_opt(2026, 12, 30).unwrap(),
+            hari: None,
+            penginapan: None,
+            hindari_hujan: false,
+            tersimpan: &[],
+            pelapor: &pelapor,
+            asal_tetap: None,
+            awalan: String::new(),
         };
         let b = app.bacaan_kata_kunci(&p);
         assert!(memilih(&b));
-        let r = app.dengan_contoh(&p, &b, &Waktu { mulai: 720, hari: 3, hari_ke: 364 }, &mut vec![]).ok().unwrap();
+        let r = app.dengan_contoh(&p, &b, &Waktu { mulai: 720, hari: 3, hari_ke: 364, tanggal: p.tanggal }, &mut vec![]).ok().unwrap();
         assert!(r.pilihan && r.perhentian.len() > 2);
         assert!(r.perhentian.iter().all(|x| x.jenis == Jenis::Makan));
         assert!(r.perhentian.is_sorted_by(|a, b| a.km <= b.km));

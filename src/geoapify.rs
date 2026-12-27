@@ -25,6 +25,8 @@ pub struct Cari {
     /// Saring berdasarkan nama, untuk hal yang tidak punya kategori seperti sate.
     pub nama: Option<String>,
     pub syarat: Option<&'static str>,
+    /// Nama pengganti untuk tempat tanpa nama, seperti ATM. Bila kosong, tempat tanpa nama dilewati.
+    pub tanpa_nama: Option<&'static str>,
     pub tag: Vec<String>,
     pub senja: bool,
     pub radius_m: u32,
@@ -253,10 +255,21 @@ impl Geoapify {
         ];
         isian.extend(c.nama.clone().map(|n| ("name", n)));
         // Hutan dan taman tanpa nama tidak berguna sebagai tujuan.
-        isian.push(("conditions", c.syarat.map_or("named".into(), |s| format!("named,{s}"))));
+        if c.tanpa_nama.is_none() {
+            isian.push(("conditions", c.syarat.map_or("named".into(), |s| format!("named,{s}"))));
+        }
         let hasil = self.ambil("/v2/places", &isian).await?;
         let fitur = hasil["features"].as_array().ok_or("Jawaban Geoapify tidak terbaca")?;
-        Ok(fitur.iter().filter_map(|f| jadi_tempat(&f["properties"], &c.tag, c.senja)).collect())
+        let jadi = |f: &Value| {
+            let mut p = f["properties"].clone();
+            if let Some(n) = c.tanpa_nama
+                && p["name"].as_str().is_none_or(|s| s.trim().is_empty())
+            {
+                p["name"] = n.into();
+            }
+            jadi_tempat(&p, &c.tag, c.senja)
+        };
+        Ok(fitur.iter().filter_map(jadi).collect())
     }
 
     /// Mencari satu tempat dari namanya, di Indonesia, mendahulukan yang dekat.
