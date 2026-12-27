@@ -36,9 +36,9 @@ Batas harian diatur di `.env` dan dihitung di `.kuota.json`. Satu pertanyaan mem
 
 Isi `KATA_SANDI` (minimal 12 karakter) untuk memakai login. Tanpa itu, aplikasi hanya mau dibuka di komputer ini. Sesi berlaku 30 hari, dan mengganti kata sandi mengeluarkan semua perangkat. Setelah 10 percobaan gagal, login ditutup sampai 15 menit.
 
-### Memasang di VPS dengan Cloudflare Tunnel
+### Memasang di VPS dengan systemd dan Cloudflare Tunnel
 
-Butuh Docker dengan Compose, dan RAM sekitar 2 GB saat membangun (swap boleh). Ganti `trip.domainmu.com` dengan alamatmu.
+Butuh Node 20.19+, Rust 1.94.1+, dan alat bangun C (`sudo apt install build-essential cmake pkg-config curl`). Ganti `trip.domainmu.com` dengan alamatmu.
 
 1. Clone kedua repo bersebelahan. Nama foldernya harus `backend` dan `frontend`.
 
@@ -46,22 +46,22 @@ Butuh Docker dengan Compose, dan RAM sekitar 2 GB saat membangun (swap boleh). G
    mkdir -p ~/itenary-ai && cd ~/itenary-ai && git clone https://github.com/AmarMsd/itenary-system-be.git backend && git clone https://github.com/AmarMsd/itenary-system-fe.git frontend
    ```
 
-2. Isi `KATA_SANDI`, `ANTHROPIC_API_KEY`, dan `GEOAPIFY_API_KEY`. File ini tidak pernah masuk git.
+2. Jalankan skrip pemasangan. Yang pertama hanya membuat `/etc/itenary-ai.env`, lalu berhenti.
 
    ```bash
-   cd ~/itenary-ai/backend && install -m 600 .env.example .env && nano .env
+   ~/itenary-ai/backend/deploy/pasang.sh
    ```
 
-3. Bangun dan jalankan.
+3. Isi `KATA_SANDI` (huruf dan angka saja, minimal 12), `ANTHROPIC_API_KEY`, dan `GEOAPIFY_API_KEY`. File ini hanya bisa dibaca root.
 
    ```bash
-   docker compose up -d --build
+   sudo nano /etc/itenary-ai.env
    ```
 
-4. Pastikan jawabannya `ok`.
+4. Jalankan lagi skripnya untuk membangun dan menyalakan layanan.
 
    ```bash
-   curl http://127.0.0.1:8787/api/sehat
+   ~/itenary-ai/backend/deploy/pasang.sh
    ```
 
 5. Tambahkan alamatnya ke tunnel. Di dasbor Cloudflare, buka tunnel yang dipakai, tambahkan hostname `trip.domainmu.com` dengan layanan `HTTP` ke `localhost:8787`. Bila tunnel diatur lewat `config.yml`, tambahkan ini di atas aturan terakhir, jalankan `cloudflared tunnel route dns NAMA_TUNNEL trip.domainmu.com`, lalu mulai ulang cloudflared.
@@ -71,15 +71,19 @@ Butuh Docker dengan Compose, dan RAM sekitar 2 GB saat membangun (swap boleh). G
      service: http://localhost:8787
    ```
 
-Bila cloudflared sendiri berjalan di Docker, `localhost` menunjuk ke wadahnya. Sambungkan keduanya ke jaringan Docker yang sama dan pakai `http://itenary-ai:8080`.
-
 Untuk memperbarui:
 
 ```bash
-cd ~/itenary-ai && git -C backend pull && git -C frontend pull && cd backend && docker compose up -d --build
+cd ~/itenary-ai && git -C backend pull && git -C frontend pull && backend/deploy/pasang.sh
 ```
 
-Log: `docker compose logs -f`. Jalankan satu instans saja, karena kuota dan batas percobaan login dihitung per server.
+Log: `journalctl -u itenary-ai -f`. Setelah mengubah `/etc/itenary-ai.env`: `sudo systemctl restart itenary-ai`. Jalankan satu instans saja, karena kuota dan batas percobaan login dihitung per server.
+
+Bila memasang di balik proxy dengan cara lain, isi `PUBLIK=1` supaya login tetap wajib.
+
+### Alternatif: Docker
+
+Isi `.env` seperti `.env.example`, lalu jalankan `docker compose up -d --build` di folder `backend`. Alamat dan pengaturan tunnel-nya sama. Bila cloudflared sendiri berjalan di Docker, sambungkan keduanya ke jaringan Docker yang sama dan pakai `http://itenary-ai:8080`.
 
 ## Isi
 
@@ -87,7 +91,7 @@ Log: `docker compose logs -f`. Jalankan satu instans saja, karena kuota dan bata
 |---|---|
 | `data/tempat.json` | 28 tempat contoh. Tambah atau ubah tempat di sini, lalu jalankan ulang backend |
 | `src/layanan.rs` | Menggabungkan Claude, Geoapify, dan data contoh |
-| `src/claude.rs` | Claude membaca pertanyaan |
+| `src/claude.rs` | Claude membaca pertanyaan dan mencari tempat viral di web |
 | `src/geoapify.rs` | Pencarian tempat, titik dari nama, dan rute |
 | `src/jam.rs` | Membaca jam buka format OpenStreetMap |
 | `src/masuk.rs` | Login dan sesi |
@@ -106,7 +110,7 @@ Log: `docker compose logs -f`. Jalankan satu instans saja, karena kuota dan bata
 - Di luar Jogja, semua tempat berasal dari Geoapify, jadi lebih banyak yang jam bukanya tidak diketahui.
 - `sumber_jam` dan `sumber_titik` bernilai `osm` (OpenStreetMap) atau `perkiraan`. Periksa yang perkiraan sebelum berangkat.
 - GPS hanya berfungsi di `localhost` atau HTTPS.
-- Gambar peta diambil dari OpenStreetMap, jadi area yang dilihat terkirim ke sana. Bila Geoapify aktif, posisi GPS dikirim ke Geoapify untuk mencari tempat dan rute.
+- Gambar peta diambil dari OpenStreetMap, jadi area yang dilihat terkirim ke sana. Bila Geoapify aktif, posisi GPS dikirim ke Geoapify untuk mencari tempat dan rute. Untuk pertanyaan viral, nama kecamatan dan kota dikirim ke Claude, tetapi koordinatnya tidak.
 
 ## Kredit
 

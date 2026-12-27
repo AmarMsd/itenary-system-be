@@ -12,6 +12,8 @@ pub struct Maksud {
     pub minat: Vec<String>,
     pub batas_menit: Option<i32>,
     pub dekat: bool,
+    /// Daftar pilihan tanpa jenis tertentu, jadi wisata dan makan dibagi rata.
+    pub campur: bool,
     /// Urutan yang diminta untuk tiap id tujuan atau minat. Yang tidak tercatat berarti 1.
     pub tahap: HashMap<String, i32>,
     /// Tambahan waktu jalan dari rute asli, 0,5 berarti 50% lebih lama dari perkiraan.
@@ -35,13 +37,13 @@ impl Maksud {
 }
 
 const MINAT: &[(&str, &[&str])] = &[
-    ("makan", &["makan", "lapar", "laper", "kuliner", "sarapan", "restoran", "warung"]),
+    ("makan", &["makan", "lapar", "laper", "kuliner", "sarapan", "restoran", "restauran", "restaurant", "resto", "warung"]),
     ("gudeg", &["gudeg"]),
     ("sate", &["sate"]),
     ("soto", &["soto"]),
     ("mie", &["mie", "mi", "bakmi"]),
     ("vegetarian", &["vegetarian", "vegan", "jamur"]),
-    ("kopi", &["kopi", "ngopi", "nongkrong"]),
+    ("kopi", &["kopi", "ngopi", "nongkrong", "kafe", "cafe"]),
     ("pantai", &["pantai", "laut"]),
     ("candi", &["candi"]),
     ("museum", &["museum"]),
@@ -96,6 +98,11 @@ pub fn geser_hari(teks: &str, hari_ini: u32) -> u32 {
     } else {
         0
     }
+}
+
+pub fn minta_viral(teks: &str) -> bool {
+    const VIRAL: [&str; 8] = ["viral", "hits", "hitz", "ngetren", "trending", "populer", "kekinian", "fyp"];
+    teks.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|k| VIRAL.contains(&k))
 }
 
 const SAMBUNG: &[&str] = &["terus", "trus", "lalu", "kemudian", "habis itu", "abis itu", "setelah itu"];

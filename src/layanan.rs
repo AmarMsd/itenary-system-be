@@ -1,10 +1,10 @@
 //! Menggabungkan Claude, Geoapify, dan data contoh. Setiap layanan yang gagal punya cadangan.
-use crate::claude::{Bacaan, Claude, Kategori, Keinginan, Tujuan};
+use crate::claude::{Bacaan, Bentuk, Claude, Kategori, Keinginan, TempatViral, Tujuan};
 use crate::data::{self, Jenis, Tempat};
 use crate::geo::{self, Titik};
 use crate::geoapify::{self, Cari, Geoapify, Rute};
 use crate::kuota::{Kuota, Layanan};
-use crate::rencana::{self, Asal, Rencana};
+use crate::rencana::{self, Asal, Rencana, TanpaTitik};
 use crate::tanya::{self, Maksud};
 use chrono::{Datelike, Days, NaiveDate};
 use std::{collections::HashMap, hash::Hash, sync::Mutex};
@@ -17,6 +17,9 @@ const KM_BAGIAN: f64 = 0.2;
 const MAKS_HARI_KE_DEPAN: i64 = 60;
 /// GPS di luar jarak ini berarti pengguna merencanakan kota lain.
 const KM_KOTA: f64 = 45.0;
+/// Pencarian viral membaca beberapa halaman web, jadi biayanya jauh di atas membaca pertanyaan.
+const HARGA_VIRAL: u32 = 5;
+const KM_VIRAL_DEKAT: f64 = 15.0;
 const JOGJA: Titik = (-7.7932, 110.3658);
 
 pub struct Aplikasi {
@@ -34,6 +37,8 @@ pub struct Ingatan {
     pencarian: Simpanan<(Cari, String), Vec<Tempat>>,
     titik: Simpanan<String, Option<Tempat>>,
     rute: Simpanan<String, Rute>,
+    daerah: Simpanan<String, Option<String>>,
+    viral: Simpanan<String, Vec<(TempatViral, Option<Tempat>)>>,
 }
 
 struct Simpanan<K, V>(Mutex<HashMap<K, V>>);
@@ -205,11 +210,16 @@ impl Aplikasi {
             tanggal: p.tanggal.checked_add_days(Days::new(geser as u64)).map(|t| t.to_string()),
             jam_mulai: None,
             dekat: m.dekat,
+            bentuk: if m.minat.len() == 1 && m.minat[0] != "senja" && m.batas_menit.is_none() { Bentuk::Pilihan } else { Bentuk::Perjalanan },
+            viral: tanya::minta_viral(p.pertanyaan),
         }
     }
 
     fn dengan_contoh(&self, p: &Permintaan<'_>, b: &Bacaan, w: &Waktu, catatan: &mut Vec<String>) -> Result<Rencana, Galat> {
         let mut m = maksud_dasar(b);
+        if b.viral {
+            catatan.push("Info tempat viral butuh Geoapify dan Claude. Ini daftar biasa".into());
+        }
         if let Some(k) = b.kota.as_ref().filter(|k| !di_jogja(k)) {
             return Err(galat("luar_jangkauan", format!("Data contoh baru mencakup Jogja, belum {k}")));
         }
@@ -242,6 +252,9 @@ impl Aplikasi {
         }
         m.hindari = self.hindari(b, &self.contoh);
         m.terbenam = Some(geo::terbenam((asal.lat, asal.lng), w.hari_ke));
+        if memilih(b) {
+            return Ok(rencana::pilih(asal, w.mulai, w.hari, &m, p.lewati, &self.contoh));
+        }
         Ok(rencana::susun(asal, w.mulai, w.hari, &m, p.lewati, &self.contoh))
     }
 
@@ -334,24 +347,38 @@ impl Aplikasi {
             }
         }
 
-        let kunci = |c: &Cari| (c.clone(), petak(pusat));
-        let daftar = pencarian(b);
-        let kredit = daftar.iter().filter(|c| self.ingatan.pencarian.ambil(&kunci(c)).is_none()).map(Cari::kredit).sum();
-        self.bayar(kredit, p).map_err(galat_peta)?;
-        let tugas = daftar.iter().map(|c| async move {
-            let kunci = (c.clone(), petak(pusat));
-            if let Some(t) = self.ingatan.pencarian.ambil(&kunci) {
-                return Ok(t);
-            }
-            let t = g.cari(c, pusat).await?;
-            self.ingatan.pencarian.simpan(kunci, t.clone());
-            Ok::<_, String>(t)
-        });
-        for hasil in bersama(tugas.collect()).await {
-            for t in hasil.map_err(galat_peta)? {
-                gabung(&mut tempat, t);
+        let mut viral = None;
+        if b.viral {
+            match self.viral(g, p, b, pusat).await {
+                Ok(v) if v.is_empty() => catatan.push("Tidak ada info tempat viral di sekitar sini. Ini daftar biasa".into()),
+                Ok(v) => viral = Some(v),
+                Err(e) => catatan.push(format!("{e}. Info viral tidak tersedia, jadi ini daftar biasa")),
             }
         }
+        if memilih(b) {
+            let mut hasil = match viral {
+                Some(v) => self.pilihan_viral(asal, w, p, b, &v),
+                None => {
+                    self.cari_semua(g, p, pusat, &pencarian(b, false), &mut tempat).await?;
+                    m.hindari = self.hindari(b, &tempat);
+                    let sedikit = rencana::pilih(asal.clone(), w.mulai, w.hari, &m, p.lewati, &tempat);
+                    if b.dekat && sedikit.perhentian.len() < 3 {
+                        self.cari_semua(g, p, pusat, &pencarian(&Bacaan { dekat: false, ..b.clone() }, false), &mut tempat).await?;
+                        rencana::pilih(asal, w.mulai, w.hari, &m, p.lewati, &tempat)
+                    } else {
+                        sedikit
+                    }
+                }
+            };
+            hasil.sumber = "geoapify";
+            return Ok(hasil);
+        }
+        // Untuk perjalanan, tempat viral ikut dipertimbangkan dan lebih diutamakan.
+        for mut t in viral.into_iter().flatten().filter_map(|(_, t)| t).filter(|t| t.sumber_titik != "alamat") {
+            t.bobot = 12.0;
+            gabung(&mut tempat, t);
+        }
+        self.cari_semua(g, p, pusat, &pencarian(b, true), &mut tempat).await?;
         m.hindari = self.hindari(b, &tempat);
 
         // Waktu tempuh asli sering lebih lama. Bila ada yang keburu tutup, susun lagi dengan waktu itu.
@@ -407,6 +434,117 @@ impl Aplikasi {
         Ok(terbaik.expect("minimal satu putaran").1)
     }
 
+    async fn cari_semua(&self, g: &Geoapify, p: &Permintaan<'_>, pusat: Titik, daftar: &[Cari], tempat: &mut Vec<Tempat>) -> Result<(), Galat> {
+        let kunci = |c: &Cari| (c.clone(), petak(pusat));
+        let kredit = daftar.iter().filter(|c| self.ingatan.pencarian.ambil(&kunci(c)).is_none()).map(Cari::kredit).sum();
+        self.bayar(kredit, p).map_err(galat_peta)?;
+        let tugas = daftar.iter().map(|c| async move {
+            let kunci = (c.clone(), petak(pusat));
+            if let Some(t) = self.ingatan.pencarian.ambil(&kunci) {
+                return Ok(t);
+            }
+            let t = g.cari(c, pusat).await?;
+            self.ingatan.pencarian.simpan(kunci, t.clone());
+            Ok::<_, String>(t)
+        });
+        for hasil in bersama(tugas.collect()).await {
+            for t in hasil.map_err(galat_peta)? {
+                gabung(tempat, t);
+            }
+        }
+        Ok(())
+    }
+
+    /// Tempat viral dari web beserta titiknya di peta, bila ketemu.
+    async fn viral(&self, g: &Geoapify, p: &Permintaan<'_>, b: &Bacaan, pusat: Titik) -> Result<Vec<(TempatViral, Option<Tempat>)>, String> {
+        let claude = self.claude.as_ref().ok_or("Claude belum aktif")?;
+        let minat: Vec<String> = b.keinginan.iter().map(|k| k.kata_cari.trim().to_lowercase()).collect();
+        let kunci = format!("{} {} {}", p.tanggal, petak(pusat), minat.join(","));
+        if let Some(v) = self.ingatan.viral.ambil(&kunci) {
+            return Ok(v);
+        }
+        let daerah = match self.ingatan.daerah.ambil(&petak(pusat)) {
+            Some(d) => d,
+            None => {
+                self.bayar(1, p)?;
+                let d = g.daerah(pusat).await?;
+                self.ingatan.daerah.simpan(petak(pusat), d.clone());
+                d
+            }
+        }
+        .ok_or("Nama daerahmu tidak ditemukan")?;
+        if !self.kuota.ambil(Layanan::Claude, HARGA_VIRAL, &p.tanggal.to_string()) {
+            return Err("Batas harian Claude tercapai".into());
+        }
+        let bulan = format!("{} {}", BULAN[p.tanggal.month0() as usize], p.tanggal.year());
+        let ditemukan = claude.viral(p.pertanyaan.trim(), &daerah, &bulan).await?;
+        self.bayar(ditemukan.len() as u32, p)?;
+        let mut hasil: Vec<(TempatViral, Option<Tempat>)> = Vec::new();
+        for (i, kelompok) in ditemukan.chunks(MAKS_PENCARIAN).enumerate() {
+            if i > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            let titik = bersama(kelompok.iter().map(|v| g.titik_tepat(&v.nama, &v.alamat, pusat)).collect()).await;
+            for (v, t) in kelompok.iter().zip(titik) {
+                // Tanpa titik, tempatnya tetap bisa dibuka lewat pencarian Google Maps.
+                let t = t.unwrap_or_else(|e| {
+                    eprintln!("Titik {} gagal: {e}", v.nama);
+                    None
+                });
+                let t = t.map(|t| Tempat { jenis: v.jenis, nama: v.nama.clone(), catatan: v.alasan.clone(), ..t });
+                hasil.push((v.clone(), t));
+            }
+        }
+        // Yang belum ada di peta diperkirakan dari nama jalannya.
+        let belum: Vec<usize> = (0..hasil.len()).filter(|i| hasil[*i].1.is_none()).collect();
+        if self.bayar(belum.len() as u32, p).is_ok() {
+            for kelompok in belum.chunks(MAKS_PENCARIAN) {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let titik = bersama(kelompok.iter().map(|i| g.titik_alamat(&hasil[*i].0.alamat, pusat)).collect()).await;
+                for (i, t) in kelompok.iter().zip(titik) {
+                    let t = t.unwrap_or_else(|e| {
+                        eprintln!("Alamat {} gagal: {e}", hasil[*i].0.nama);
+                        None
+                    });
+                    hasil[*i].1 = t.map(|t| perkiraan(&hasil[*i].0, t));
+                }
+            }
+        }
+        self.ingatan.viral.simpan(kunci, hasil.clone());
+        Ok(hasil)
+    }
+
+    fn pilihan_viral(&self, asal: Asal, w: &Waktu, p: &Permintaan<'_>, b: &Bacaan, viral: &[(TempatViral, Option<Tempat>)]) -> Rencana {
+        let batas = if b.dekat { KM_VIRAL_DEKAT } else { KM_KOTA };
+        let pusat = (asal.lat, asal.lng);
+        let mut tempat: Vec<Tempat> = Vec::new();
+        for t in viral.iter().filter_map(|(_, t)| t.as_ref()).filter(|t| geo::km_lurus(pusat, (t.lat, t.lng)) <= batas) {
+            if !tempat.iter().any(|x| x.id == t.id) {
+                tempat.push(t.clone());
+            }
+        }
+        // Jenisnya sudah disaring Claude, jadi minat tidak diperiksa lagi.
+        let m = Maksud { dekat: b.dekat, hindari: self.hindari(b, &tempat), ..Default::default() };
+        let mut hasil = rencana::pilih(asal, w.mulai, w.hari, &m, p.lewati, &tempat);
+        for h in &mut hasil.perhentian {
+            let Some((v, _)) = viral.iter().find(|(v, _)| v.nama == h.nama) else { continue };
+            h.sumber_web = Some(v.sumber.clone());
+            h.tujuan_maps = h.lokasi_perkiraan.then(|| format!("{}, {}", v.nama, v.alamat));
+        }
+        let dihindari = |n: &str| b.hindari.iter().any(|h| !h.trim().is_empty() && n.to_lowercase().contains(&h.trim().to_lowercase()));
+        hasil.tanpa_titik = viral
+            .iter()
+            .filter(|(v, t)| t.is_none() && !dihindari(&v.nama))
+            .map(|(v, _)| TanpaTitik {
+                nama: v.nama.clone(),
+                catatan: v.alasan.clone(),
+                sumber_web: v.sumber.clone(),
+                maps_url: rencana::cari_maps(&format!("{}, {}", v.nama, v.alamat)),
+            })
+            .collect();
+        hasil
+    }
+
     async fn rute(&self, g: &Geoapify, titik: &[Titik], p: &Permintaan<'_>) -> Result<Rute, String> {
         let kunci = titik.iter().map(|t| format!("{:.4},{:.4}", t.0, t.1)).collect::<Vec<_>>().join("|");
         if let Some(r) = self.ingatan.rute.ambil(&kunci) {
@@ -417,6 +555,34 @@ impl Aplikasi {
         self.ingatan.rute.simpan(kunci, r.clone());
         Ok(r)
     }
+}
+
+/// Tempat viral yang lokasinya hanya diketahui sampai nama jalannya.
+fn perkiraan(v: &TempatViral, t: Titik) -> Tempat {
+    Tempat {
+        id: format!("alamat:{}", v.nama.to_lowercase()),
+        nama: v.nama.clone(),
+        alias: vec![],
+        jenis: v.jenis,
+        tag: vec![],
+        lat: t.0,
+        lng: t.1,
+        buka: "08:00".into(),
+        tutup: "21:00".into(),
+        libur: vec![],
+        sumber_jam: "tidak_ada".into(),
+        sumber_titik: "alamat".into(),
+        durasi: 50,
+        bobot: 3.0,
+        senja: false,
+        catatan: v.alasan.clone(),
+        jadwal: None,
+    }
+}
+
+/// Pengguna ingin memilih satu tempat, bukan dibuatkan rangkaian.
+fn memilih(b: &Bacaan) -> bool {
+    b.bentuk == Bentuk::Pilihan && b.tujuan.is_empty() && (b.viral || !b.keinginan.is_empty())
 }
 
 /// Petak sekitar 1 km, supaya GPS yang bergeser sedikit tidak memicu pencarian baru.
@@ -455,7 +621,7 @@ fn tuju(m: &mut Maksud, t: &Tempat, tahap: i32) {
 }
 
 fn maksud_dasar(b: &Bacaan) -> Maksud {
-    let mut m = Maksud { batas_menit: b.batas_menit.filter(|m| (30..=1440).contains(m)), dekat: b.dekat, ..Default::default() };
+    let mut m = Maksud { batas_menit: b.batas_menit.filter(|m| (30..=1440).contains(m)), dekat: b.dekat, campur: b.keinginan.is_empty(), ..Default::default() };
     for (nama, tahap) in b.keinginan.iter().map(|k| (nama_minat(k), k.tahap)).filter(|(n, _)| !n.is_empty()) {
         if !m.minat.contains(&nama) {
             m.tahap.insert(nama.clone(), tahap);
@@ -488,7 +654,8 @@ async fn bersama<F: Future>(tugas: Vec<F>) -> Vec<F::Output> {
 }
 
 /// Keinginan lebih dulu, lalu wisata dan makan umum untuk mengisi sisa rencana.
-fn pencarian(b: &Bacaan) -> Vec<Cari> {
+/// Tanpa `pengisi`, hanya yang diminta yang dicari.
+fn pencarian(b: &Bacaan, pengisi: bool) -> Vec<Cari> {
     let radius = |m: u32| if b.dekat { 6000 } else { m };
     let senja = b.keinginan.iter().any(|k| k.kategori == Kategori::Senja);
     let mut daftar: Vec<Cari> = Vec::new();
@@ -538,8 +705,11 @@ fn pencarian(b: &Bacaan) -> Vec<Cari> {
         radius_m: radius(radius_m),
         jumlah,
     };
-    daftar.push(umum(WISATA, Jenis::Wisata, 40000, 60));
-    if !ada_makan {
+    let pengisi = pengisi || daftar.is_empty();
+    if pengisi {
+        daftar.push(umum(WISATA, Jenis::Wisata, 40000, 60));
+    }
+    if pengisi && !ada_makan {
         daftar.push(umum(MAKAN, Jenis::Makan, 20000, 40));
     }
     daftar.truncate(MAKS_PENCARIAN);
@@ -552,6 +722,43 @@ const WISATA: &str = "tourism.attraction,entertainment.museum,entertainment.zoo,
 #[cfg(test)]
 mod uji {
     use super::*;
+
+    fn ingin(kategori: Kategori) -> Bacaan {
+        Bacaan {
+            keinginan: vec![Keinginan { kategori, kata_cari: kategori.nama().into(), tahap: 1 }],
+            bentuk: Bentuk::Pilihan,
+            dekat: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pilihan_restoran_tidak_mencari_wisata() {
+        let daftar = pencarian(&ingin(Kategori::Makan), false);
+        assert_eq!(daftar.iter().map(|c| c.kategori).collect::<Vec<_>>(), [MAKAN]);
+        // Tanpa jenis, misalnya "tempat viral" saat web tidak tersedia, keduanya dicari.
+        assert_eq!(pencarian(&Bacaan { viral: true, ..Default::default() }, false).len(), 2);
+    }
+
+    #[test]
+    fn pilihan_restoran_hanya_berisi_tempat_makan() {
+        let app = Aplikasi { contoh: data::muat(), claude: None, geoapify: None, kuota: Kuota::baru(None, 1, 1), ingatan: Default::default() };
+        let p = Permintaan {
+            pertanyaan: "restoran terdekat",
+            lokasi: Some(JOGJA),
+            tanpa_gps: false,
+            jam_mulai: None,
+            lewati: &[],
+            kini: 12 * 60,
+            tanggal: NaiveDate::from_ymd_opt(2026, 12, 30).unwrap(),
+        };
+        let b = app.bacaan_kata_kunci(&p);
+        assert!(memilih(&b));
+        let r = app.dengan_contoh(&p, &b, &Waktu { mulai: 720, hari: 3, hari_ke: 364 }, &mut vec![]).ok().unwrap();
+        assert!(r.pilihan && r.perhentian.len() > 2);
+        assert!(r.perhentian.iter().all(|x| x.jenis == Jenis::Makan));
+        assert!(r.perhentian.is_sorted_by(|a, b| a.km <= b.km));
+    }
 
     #[test]
     fn bagian_tempat_contoh_tidak_digandakan() {

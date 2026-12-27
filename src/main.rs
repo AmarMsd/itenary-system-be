@@ -209,7 +209,9 @@ async fn main() {
     let alamat = isi_env("ALAMAT").unwrap_or_else(|| {
         format!("{}:{}", isi_env("HOST_DENGAR").unwrap_or("127.0.0.1".into()), isi_env("PORT").unwrap_or("8787".into()))
     });
-    let lokal = ["127.0.0.1:", "localhost:", "[::1]:"].iter().any(|a| alamat.starts_with(a));
+    // Di balik tunnel atau proxy, alamatnya lokal tetapi aplikasinya bisa dibuka dari internet.
+    let publik = isi_env("PUBLIK").is_some();
+    let lokal = !publik && ["127.0.0.1:", "localhost:", "[::1]:"].iter().any(|a| alamat.starts_with(a));
     let penjaga: Penjaga = match isi_env("KATA_SANDI") {
         Some(s) => Some(Arc::new(Masuk::baru(&s, !lokal).unwrap_or_else(|e| berhenti(e)))),
         None if lokal => None,

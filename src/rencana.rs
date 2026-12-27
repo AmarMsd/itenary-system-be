@@ -12,6 +12,9 @@ const BATAS_BAWAAN: i32 = 8 * 60;
 const BATAS_MALAM: i32 = 23 * 60 + 30;
 const MAKS_KM_SEKALI_JALAN: f64 = 35.0;
 const MAKS_KM_DEKAT: f64 = 6.0;
+const MAKS_PILIHAN: usize = 8;
+/// Pilihan yang tutup sebelum sempat singgah selama ini tidak ditampilkan.
+const MIN_SEMPAT: i32 = 30;
 /// Dipakai bila lokasi tidak diketahui.
 const TERBENAM_BAWAAN: i32 = 1070;
 /// Tiba paling awal sekian menit sebelum matahari terbenam supaya masih disebut menjelang senja.
@@ -51,10 +54,28 @@ pub struct Perhentian {
     #[serde(skip)]
     alasan_utama: String,
     pub catatan: String,
+    /// Halaman web yang menyebut tempat ini viral.
+    pub sumber_web: Option<String>,
+    /// Titiknya hanya perkiraan dari nama jalan, jadi navigasi memakai `tujuan_maps`.
+    pub lokasi_perkiraan: bool,
+    /// Nama dan alamat untuk dicari Google Maps.
+    pub tujuan_maps: Option<String>,
+}
+
+/// Tempat dari web yang belum ditemukan di peta.
+#[derive(Clone, Debug, Serialize)]
+pub struct TanpaTitik {
+    pub nama: String,
+    pub catatan: String,
+    pub sumber_web: String,
+    pub maps_url: String,
 }
 
 #[derive(Debug, Serialize)]
 pub struct Rencana {
+    /// true bila `perhentian` adalah daftar untuk dipilih, masing-masing dihitung dari titik awal.
+    pub pilihan: bool,
+    pub tanpa_titik: Vec<TanpaTitik>,
     pub asal: Asal,
     pub mulai: String,
     pub selesai: String,
@@ -321,6 +342,9 @@ fn susun_urut(
             alasan: lengkapi(&utama, c.menit, dari),
             alasan_utama: utama,
             catatan: c.t.catatan.clone(),
+            sumber_web: None,
+            lokasi_perkiraan: false,
+            tujuan_maps: None,
         });
 
         sisa_tujuan.retain(|id| **id != c.t.id);
@@ -345,6 +369,8 @@ fn susun_urut(
     }
 
     let rencana = Rencana {
+        pilihan: false,
+        tanpa_titik: vec![],
         garis: None,
         hari_berangkat: None,
         sumber: "contoh",
@@ -358,6 +384,82 @@ fn susun_urut(
         asal,
     };
     (rencana, gagal)
+}
+
+/// Daftar tempat yang sesuai permintaan, bukan rangkaian. Yang tutup saat tiba tidak ditampilkan,
+/// sedangkan yang jamnya tidak diketahui tetap ditampilkan dengan keterangan.
+pub fn pilih(asal: Asal, mulai: i32, hari: u32, maksud: &Maksud, lewati: &[String], tempat: &[Tempat]) -> Rencana {
+    let titik_asal = (asal.lat, asal.lng);
+    let mut calon: Vec<(f64, Perhentian)> = tempat
+        .iter()
+        .filter(|t| !lewati.contains(&t.id) && !maksud.hindari.contains(&t.id))
+        .filter(|t| maksud.minat.is_empty() || maksud.minat.iter().any(|m| cocok(t, m)))
+        .filter_map(|t| {
+            let km = geo::km_jalan(titik_asal, (t.lat, t.lng));
+            let menit = geo::menit_jalan(km);
+            let tiba = mulai + menit;
+            let tutup = t.buka_selama(tiba, tiba + MIN_SEMPAT, hari);
+            let tak_pasti = t.sumber_jam == "tidak_ada";
+            if tutup.is_none() && !tak_pasti {
+                return None;
+            }
+            let derajat = geo::derajat(titik_asal, (t.lat, t.lng));
+            let selalu_buka = t.buka == "00:00" && t.tutup == "24:00";
+            // "Terdekat" berarti jarak yang menentukan. Selain itu, tempat yang lebih dikenal boleh sedikit lebih jauh.
+            let urutan = if maksud.dekat { km } else { km - t.bobot };
+            let p = Perhentian {
+                id: t.id.clone(),
+                nama: t.nama.clone(),
+                jenis: t.jenis,
+                lat: t.lat,
+                lng: t.lng,
+                km: bulat(km),
+                km_kumulatif: bulat(km),
+                menit,
+                tunggu: 0,
+                durasi: t.durasi,
+                terbenam: None,
+                derajat: derajat.round(),
+                arah: geo::arah(derajat),
+                tiba: jam(tiba),
+                berangkat: jam(tiba + t.durasi),
+                tutup: tutup.filter(|_| !selalu_buka && !tak_pasti).map(jam),
+                jam_perkiraan: t.sumber_jam == "perkiraan",
+                jam_tidak_ada: tak_pasti,
+                alasan: lengkapi(t.catatan.trim_end_matches('.'), menit, &asal.nama),
+                alasan_utama: String::new(),
+                catatan: t.catatan.clone(),
+                sumber_web: None,
+                lokasi_perkiraan: t.sumber_titik == "alamat",
+                tujuan_maps: None,
+            };
+            Some((urutan, p))
+        })
+        .collect();
+    calon.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut perhentian: Vec<Perhentian> = Vec::new();
+    for (_, p) in calon {
+        // Tanpa jenis yang diminta, warung terdekat tidak boleh memenuhi seluruh daftar.
+        let sejenis = perhentian.iter().filter(|x| (x.jenis == Jenis::Wisata) == (p.jenis == Jenis::Wisata)).count();
+        if perhentian.len() < MAKS_PILIHAN && (!maksud.minat.is_empty() || !maksud.campur || sejenis < MAKS_PILIHAN / 2) {
+            perhentian.push(p);
+        }
+    }
+    Rencana {
+        pilihan: true,
+        tanpa_titik: vec![],
+        garis: None,
+        hari_berangkat: None,
+        sumber: "contoh",
+        maps_url: String::new(),
+        mulai: jam(mulai),
+        selesai: jam(mulai),
+        total_km: 0.0,
+        total_menit_jalan: 0,
+        perhentian,
+        peringatan: vec![],
+        asal,
+    }
 }
 
 impl Rencana {
@@ -433,6 +535,15 @@ fn alasan_utama(c: &Calon, tujuan: bool, tiba: i32, saat_senja: bool) -> String 
 
 fn lengkapi(utama: &str, menit: i32, dari: &str) -> String {
     format!("{utama}, {menit} menit dari {}", dari.replacen("Dekat ", "", 1).replace("Lokasimu", "lokasimu"))
+}
+
+/// Pencarian Google Maps dari nama dan alamat.
+pub fn cari_maps(teks: &str) -> String {
+    let isi: String = teks
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect();
+    format!("https://www.google.com/maps/search/?api=1&query={isi}")
 }
 
 /// Tautan resmi Google Maps, tidak butuh API key.

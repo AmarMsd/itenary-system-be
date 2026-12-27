@@ -9,6 +9,8 @@ use std::time::Duration;
 const JANGKAUAN_KM: f64 = 90.0;
 pub const TAK_TERCAPAI: &str = "Ada tempat yang tidak tercapai jalan mobil";
 const KM_COCOK: f64 = 60.0;
+/// Jalan yang ruasnya tersebar lebih jauh dari ini tidak bisa dipakai untuk memperkirakan lokasi.
+const KM_SEBARAN_JALAN: f64 = 2.0;
 
 pub struct Geoapify {
     http: Client,
@@ -159,6 +161,51 @@ fn titik_terbaik(hasil: &Value, nama: &str, dekat: Option<Titik>) -> Option<Temp
     Some(t)
 }
 
+/// Nama jalan dari alamat, tanpa nomor: "Jl. Patimura No. 3, Yogyakarta" menjadi ["patimura"].
+/// Alamat dengan patokan kilometer dilewati karena jalannya pasti panjang.
+fn nama_jalan(alamat: &str) -> Option<Vec<String>> {
+    let kata = |s: &str| -> Vec<String> { s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|k| !k.is_empty()).map(String::from).collect() };
+    if kata(alamat).iter().any(|k| k.strip_prefix("km").is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))) {
+        return None;
+    }
+    alamat.split(',').find_map(|bagian| {
+        let k = kata(bagian.split('(').next()?);
+        if !["jl", "jln", "jalan"].contains(&k.first()?.as_str()) {
+            return None;
+        }
+        let nama: Vec<String> = k.into_iter().skip(1).take_while(|k| k != "no" && k != "nomor" && !k.starts_with(|c: char| c.is_ascii_digit())).collect();
+        (!nama.is_empty()).then_some(nama)
+    })
+}
+
+/// Titik di jalan yang disebut, hanya bila nama jalannya sama dan ruasnya berdekatan.
+fn titik_jalan(hasil: &Value, jalan: &[String]) -> Option<Titik> {
+    let cocok: Vec<Titik> = hasil["results"]
+        .as_array()?
+        .iter()
+        .filter(|p| nama_jalan(p["street"].as_str().unwrap_or("")).as_deref() == Some(jalan))
+        .filter_map(|p| Some((p["lat"].as_f64()?, p["lon"].as_f64()?)))
+        .collect();
+    let awal = *cocok.first()?;
+    cocok.iter().all(|t| geo::km_lurus(awal, *t) <= KM_SEBARAN_JALAN).then_some(awal)
+}
+
+/// Semua kata penting pada nama yang lebih pendek harus ada di nama yang lain, dan nama di peta
+/// tidak boleh memuat kata yang tidak ada di web, karena itu biasanya cabang lain.
+fn nama_mirip(web: &str, alamat: &str, peta: &str) -> bool {
+    const UMUM: [&str; 16] = [
+        "cafe", "kafe", "coffee", "kopi", "resto", "restoran", "restaurant", "warung", "rumah", "makan", "wisata", "the", "dan", "and", "jogja", "yogyakarta",
+    ];
+    let kata = |s: &str| -> Vec<String> {
+        s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|k| !k.is_empty() && !UMUM.contains(k)).map(String::from).collect()
+    };
+    let (a, b, dikenal) = (kata(web), kata(peta), kata(&format!("{web} {alamat}")));
+    let b_dikenal = b.iter().all(|k| dikenal.contains(k));
+    let (pendek, panjang) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    // Satu kata umum seperti "Bukit" tidak cukup untuk nama yang panjang.
+    !pendek.is_empty() && pendek.len() * 2 >= panjang.len() && pendek.iter().all(|k| panjang.contains(k)) && b_dikenal
+}
+
 impl Geoapify {
     pub fn baru(key: String, url: Option<String>) -> Result<Self, String> {
         Ok(Self {
@@ -227,6 +274,52 @@ impl Geoapify {
         Ok(titik_terbaik(&hasil, nama, dekat))
     }
 
+    /// Seperti `titik`, tetapi namanya harus benar-benar mirip. Dipakai untuk nama dari web,
+    /// supaya kafe yang belum ada di peta tidak berubah menjadi jalan atau kotanya.
+    pub async fn titik_tepat(&self, nama: &str, alamat: &str, dekat: Titik) -> Result<Option<Tempat>, String> {
+        let isian = [
+            // Alamat dari web sering membuat Geoapify mengembalikan jalannya, bukan tempatnya.
+            ("text", nama.to_string()),
+            ("filter", format!("circle:{},{},{}", dekat.1, dekat.0, (KM_COCOK * 1000.0) as u32)),
+            ("bias", format!("proximity:{},{}", dekat.1, dekat.0)),
+            ("limit", "5".to_string()),
+            ("lang", "id".to_string()),
+            ("format", "json".to_string()),
+        ];
+        let mut mirip = self.ambil("/v1/geocode/search", &isian).await?;
+        if let Some(r) = mirip["results"].as_array_mut() {
+            r.retain(|p| p["name"].as_str().is_some_and(|n| nama_mirip(nama, alamat, n)));
+            for p in r {
+                p["rank"]["confidence"] = 1.into();
+            }
+        }
+        Ok(titik_terbaik(&mirip, nama, Some(dekat)))
+    }
+
+    /// Perkiraan titik dari alamat, untuk tempat yang belum ada di peta.
+    pub async fn titik_alamat(&self, alamat: &str, dekat: Titik) -> Result<Option<Titik>, String> {
+        let Some(jalan) = nama_jalan(alamat) else { return Ok(None) };
+        let isian = [
+            ("text", alamat.to_string()),
+            ("filter", format!("circle:{},{},{}", dekat.1, dekat.0, (KM_COCOK * 1000.0) as u32)),
+            ("bias", format!("proximity:{},{}", dekat.1, dekat.0)),
+            ("limit", "5".to_string()),
+            ("lang", "id".to_string()),
+            ("format", "json".to_string()),
+        ];
+        Ok(titik_jalan(&self.ambil("/v1/geocode/search", &isian).await?, &jalan))
+    }
+
+    /// Kecamatan dan kota dari sebuah titik, misalnya "Gedong Tengen, Yogyakarta".
+    pub async fn daerah(&self, t: Titik) -> Result<Option<String>, String> {
+        let isian = [("lat", t.0.to_string()), ("lon", t.1.to_string()), ("lang", "id".into()), ("limit", "1".into()), ("format", "json".into())];
+        let hasil = self.ambil("/v1/geocode/reverse", &isian).await?;
+        let r = &hasil["results"][0];
+        let mut bagian: Vec<&str> = ["district", "city", "county", "state"].iter().filter_map(|k| r[*k].as_str()).filter(|s| !s.is_empty()).collect();
+        bagian.dedup();
+        Ok((!bagian.is_empty()).then(|| bagian.join(", ")))
+    }
+
     pub async fn rute(&self, titik: &[Titik]) -> Result<Rute, String> {
         let isian = [
             ("waypoints", titik.iter().map(|t| format!("{},{}", t.0, t.1)).collect::<Vec<_>>().join("|")),
@@ -262,6 +355,34 @@ pub fn terjangkau(pusat: Titik, t: &Tempat) -> bool {
 mod uji {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn nama_dari_web_harus_mirip() {
+        assert!(nama_mirip("Kopi Klotok", "Pakem", "Warung Kopi Klotok"));
+        assert!(!nama_mirip("Kopi Klotok", "Pakem, Sleman", "Kopi Klotok Menoreh"));
+        assert!(nama_mirip("Tempo Gelato", "Prawirotaman", "Tempo Gelato Prawirotaman"));
+        assert!(nama_mirip("Mie Gacoan Kotabaru", "", "Mie Gacoan"));
+        assert!(!nama_mirip("Bukit Lintang Sewu", "", "Bukit"));
+        assert!(!nama_mirip("Nimna Cafe Yogyakarta", "", "Yogyakarta"));
+        assert!(!nama_mirip("Tempo Gelato", "Jalan Prawirotaman", "Jalan Prawirotaman"));
+    }
+
+    #[test]
+    fn alamat_hanya_dipakai_bila_jalannya_jelas() {
+        let jalan = |a: &str| nama_jalan(a).map(|k| k.join(" "));
+        assert_eq!(jalan("Jl. Patimura No. 3, Gondokusuman").as_deref(), Some("patimura"));
+        assert_eq!(jalan("Jl. Affandi (Gejayan), Yogyakarta").as_deref(), Some("affandi"));
+        assert_eq!(jalan("Ruko Hijau, Jalan Asem Gede 8, Jetis").as_deref(), Some("asem gede"));
+        assert_eq!(jalan("Jalan Kaliurang KM 16, Pakem"), None);
+        assert_eq!(jalan("Jalan Kaliurang km16, Pakem"), None);
+        assert_eq!(jalan("Seturan, Depok"), None);
+        let hasil = |b: &[(&str, f64)]| json!({ "results": b.iter().map(|(s, lat)| json!({ "street": s, "lat": lat, "lon": 110.36 })).collect::<Vec<_>>() });
+        let gede = ["asem".to_string(), "gede".to_string()];
+        assert_eq!(titik_jalan(&hasil(&[("Jalan Affandi", -7.77), ("Jalan Asem Gede", -7.782), ("Jalan Asem Gede", -7.781)]), &gede), Some((-7.782, 110.36)));
+        assert_eq!(titik_jalan(&hasil(&[("Jalan Asem Gede", -7.78), ("Jalan Asem Gede", -7.70)]), &gede), None);
+        assert_eq!(titik_jalan(&hasil(&[("Jalan Affandi", -7.77)]), &gede), None);
+        assert_eq!(titik_jalan(&json!({ "results": [{ "city": "Yogyakarta", "lat": -7.8, "lon": 110.3 }] }), &gede), None);
+    }
 
     #[test]
     fn titik_kosong_atau_ragu_tidak_dipakai() {

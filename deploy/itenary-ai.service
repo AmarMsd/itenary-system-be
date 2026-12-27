@@ -1,0 +1,31 @@
+[Unit]
+Description=itenary-ai
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/opt/itenary-ai/itenary-ai
+# Hanya bisa dicapai dari server ini. Dari luar lewat Cloudflare Tunnel, jadi login tetap wajib.
+Environment=HOST_DENGAR=127.0.0.1 PORT=8787 PUBLIK=1
+Environment=DIST_DIR=/opt/itenary-ai/dist BERKAS_KUOTA=/var/lib/itenary-ai/kuota.json
+EnvironmentFile=/etc/itenary-ai.env
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+# Berjalan sebagai pengguna sementara tanpa hak apa pun di server.
+DynamicUser=yes
+StateDirectory=itenary-ai
+ProtectSystem=strict
+ProtectHome=tmpfs
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

@@ -1,7 +1,8 @@
 //! Data contoh Jogja. Hasil Geoapify memakai bentuk `Tempat` yang sama.
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Jenis {
     Wisata,
